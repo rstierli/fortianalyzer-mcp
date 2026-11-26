@@ -907,11 +907,15 @@ async def run_incident_summary(params: IncidentSummaryParams) -> IncidentSummary
                     incident_ids & _ids_of(alert, _ALERT_INCIDENT_KEYS)
                 ):
                     linked.append(alert)
+    alerts_found = len(linked)
     if linked:
         if len(linked) > params.max_alerts:
+            # The rest are not in the result at all (#204).
             warnings.append(
                 f"{len(linked)} linked alerts found; only the first "
-                f"{params.max_alerts} include evidence logs"
+                f"{params.max_alerts} are listed, with their evidence logs; the other "
+                f"{len(linked) - params.max_alerts} are left out of this result "
+                f"(max_alerts={params.max_alerts})"
             )
             linked = linked[: params.max_alerts]
 
@@ -963,6 +967,7 @@ async def run_incident_summary(params: IncidentSummaryParams) -> IncidentSummary
         timeline=_timeline(incident, evidence),
         counts={
             "alerts": len(evidence),
+            "alerts_found": alerts_found,
             "evidence_logs": sum(len(e.logs) for e in evidence),
         },
         time_range=params.time_range,

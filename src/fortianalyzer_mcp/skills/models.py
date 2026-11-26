@@ -456,7 +456,10 @@ class IncidentSummary(BaseModel):
         default_factory=list,
         description="Chronological view derived from available timestamps (best-effort)",
     )
-    counts: dict[str, int] = Field(description="alerts / evidence_logs totals")
+    counts: dict[str, int] = Field(
+        description="alerts listed, alerts_found (linked alerts found, before the "
+        "max_alerts cut) and evidence_logs of the listed alerts"
+    )
     time_range: str
     warnings: list[str] = Field(default_factory=list)
 

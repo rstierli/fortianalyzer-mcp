@@ -810,7 +810,7 @@ class TestIncidentSummarySkill:
         assert result.alerts[0].alert == ALERT_LINKED
         assert len(result.alerts[0].logs) == 2
         assert result.threat_landscape == threats
-        assert result.counts == {"alerts": 1, "evidence_logs": 2}
+        assert result.counts == {"alerts": 1, "alerts_found": 1, "evidence_logs": 2}
         # Timeline: incident (1704067200) precedes alert (1704067300).
         assert [e.source for e in result.timeline] == ["incident", "alert"]
 
