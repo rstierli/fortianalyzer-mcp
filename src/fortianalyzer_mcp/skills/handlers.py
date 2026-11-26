@@ -658,6 +658,8 @@ async def run_triage(params: TriageParams) -> TriageResult:
             warnings.append(f"triggering logs unavailable: {err}")
         else:
             triggering_logs = _records(logs_res.get("data"))
+            # A reply below 100 percent may not hold all of them (#204).
+            warnings.extend(f"triggering logs: {w}" for w in logs_res.get("warnings") or [])
 
         # Related incidents: best-effort via linkage ids on the alert.
         linked_incidents = _ids_of(subject, _ALERT_INCIDENT_KEYS)
