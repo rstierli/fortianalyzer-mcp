@@ -457,7 +457,8 @@ async def wait_for_task(
     Args:
         task_id: Task ID number
         timeout: Maximum wait time in seconds (default: 300)
-        poll_interval: Seconds between status checks (default: 5)
+        poll_interval: Seconds between status checks (default: 5). A wait
+            never runs past the timeout; the task is checked once more there.
 
     Returns:
         dict: Final task status with keys:
@@ -481,17 +482,11 @@ async def wait_for_task(
         poll_interval = max(1, poll_interval)
         timeout = max(1, min(timeout, 3600))
         client = _get_client()
-        start_time = asyncio.get_running_loop().time()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last_poll = False
 
         while True:
-            elapsed = asyncio.get_running_loop().time() - start_time
-            if elapsed > timeout:
-                return {
-                    "status": "error",
-                    "completed": False,
-                    "message": f"Task {task_id} timed out after {timeout} seconds",
-                }
-
             task = await client.get_task(task_id)
             state = _normalize_task_state(task.get("state"))
 
@@ -504,8 +499,18 @@ async def wait_for_task(
                     "message": f"Task completed with state: {state}",
                 }
 
-            # Wait before next poll
-            await asyncio.sleep(poll_interval)
+            remaining = deadline - loop.time()
+            if last_poll or remaining <= 0:
+                return {
+                    "status": "error",
+                    "completed": False,
+                    "message": f"Task {task_id} timed out after {timeout} seconds",
+                }
+
+            # Never sleep past the deadline: a sleep that ends there is
+            # followed by one last poll, then the answer (#204).
+            last_poll = remaining <= poll_interval
+            await asyncio.sleep(min(poll_interval, remaining))
 
     except Exception as e:
         logger.error(f"Failed to wait for task {task_id}: {e}")
