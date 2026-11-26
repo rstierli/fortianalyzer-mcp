@@ -84,6 +84,11 @@ class IncidentsResult(BaseModel):
 
     incidents: list[IncidentRecord]
     incident_count: int
+    incident_count_is_lower_bound: bool = Field(
+        default=False,
+        description="True when the incident page filled at limit: incident_count "
+        "then counts the incidents returned, and more may lie in the window",
+    )
     alerts_scanned: int = Field(
         description="Alerts examined by the linkage-key fallback scan (0 when correlation "
         "is disabled or attachments already correlated every incident)"
@@ -381,6 +386,12 @@ class TriageResult(BaseModel):
         description="True when the alert carries no incident linkage and every "
         "attachment lookup failed: related then lists the incidents of the context "
         "window, not the ones the alert is attached to",
+    )
+    incidents_truncated: bool = Field(
+        default=False,
+        description="True when the page of context incidents an alert was checked "
+        "against was full (50): only the first 50 incidents returned for the window "
+        "were checked, so an empty related is not a clean negative",
     )
     context_stats: dict[str, Any] | None = Field(
         default=None, description="Alert/incident stats for the context window, verbatim"

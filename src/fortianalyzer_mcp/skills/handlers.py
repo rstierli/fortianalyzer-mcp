@@ -104,6 +104,9 @@ _ATTACH_CONCURRENCY = 5
 # (exact match; a missing id returns a clean empty success).
 _SUBJECT_LOOKUP_WINDOW = "30-day"
 
+# The page of context incidents triage checks an alert's membership against.
+_CONTEXT_INCIDENT_LIMIT = 50
+
 
 async def _gather_bounded[T](
     coros: list[Coroutine[Any, Any, T]], limit: int = _ATTACH_CONCURRENCY
@@ -339,6 +342,13 @@ async def run_incidents(params: IncidentsParams) -> IncidentsResult:
     if incidents_res is None:
         raise SkillExecutionError(f"could not retrieve incidents ({err})")
     incidents: list[dict[str, Any]] = incidents_res.get("data") or []
+    # One page, and the endpoint says nothing about the rest (#204).
+    page_filled = len(incidents) >= params.limit
+    if page_filled:
+        warnings.append(
+            f"incident page filled at limit {params.limit}; incident_count counts the "
+            f"first {params.limit} incidents returned for the window and is a lower bound"
+        )
 
     # Authoritative source: incident attachments (attachtype=alertevent),
     # fetched with a bounded concurrent fan-out (one GET per incident).
@@ -418,6 +428,7 @@ async def run_incidents(params: IncidentsParams) -> IncidentsResult:
     return IncidentsResult(
         incidents=records,
         incident_count=len(records),
+        incident_count_is_lower_bound=page_filled,
         alerts_scanned=len(alerts) if scan_ran else 0,
         time_range=params.time_range,
         warnings=warnings,
@@ -556,6 +567,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
     triggering_logs: list[dict[str, Any]] = []
     related: list[dict[str, Any]] = []
     related_unverified = False
+    incidents_truncated = False
 
     if params.alert_id:
         subject_type = "alert"
@@ -671,15 +683,17 @@ async def run_triage(params: TriageParams) -> TriageResult:
                 get_incidents,
                 adom=params.adom,
                 time_range=params.context_time_range,
-                limit=50,
+                limit=_CONTEXT_INCIDENT_LIMIT,
                 fields=["*"],
             )
             if inc_res is None:
                 warnings.append(f"incident context unavailable: {err}")
             else:
-                candidates = [
-                    c for c in inc_res.get("data") or [] if isinstance(c, dict) and c.get("incid")
-                ]
+                page = inc_res.get("data") or []
+                # A full page is not the window: an incident behind it was
+                # not checked (#204, the class #184 fixed for hunt).
+                incidents_truncated = len(page) >= _CONTEXT_INCIDENT_LIMIT
+                candidates = [c for c in page if isinstance(c, dict) and c.get("incid")]
                 if candidates:
                     checks = await _gather_bounded(
                         [_fetch_attached_alerts(params.adom, str(c["incid"])) for c in candidates]
@@ -691,10 +705,15 @@ async def run_triage(params: TriageParams) -> TriageResult:
                         # composing skill takes it for the alert's incidents.
                         related = candidates
                         related_unverified = True
+                        listed = (
+                            f"the first {_CONTEXT_INCIDENT_LIMIT} incidents returned for "
+                            "the window instead; the incident page filled"
+                            if incidents_truncated
+                            else "all incidents in the context window instead"
+                        )
                         warnings.append(
                             "alert carries no incident linkage field and attachment "
-                            "lookups failed; 'related' lists all incidents in the "
-                            "context window instead"
+                            f"lookups failed; 'related' lists {listed}"
                         )
                     else:
                         related = [
@@ -711,7 +730,14 @@ async def run_triage(params: TriageParams) -> TriageResult:
                                 f"{len(candidates)} context incidents; membership "
                                 "for those is unknown"
                             )
-                        if not related:
+                        if not related and incidents_truncated:
+                            warnings.append(
+                                f"alert {subject_id} is not attached to any of the first "
+                                f"{_CONTEXT_INCIDENT_LIMIT} incidents returned for the "
+                                "window; the incident page filled and the rest were not "
+                                "checked"
+                            )
+                        elif not related:
                             warnings.append(
                                 f"alert {subject_id} is not attached to any of the "
                                 f"{len(candidates)} incidents in the context window"
@@ -771,6 +797,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
         triggering_logs=triggering_logs,
         related=related,
         related_unverified=related_unverified,
+        incidents_truncated=incidents_truncated,
         context_stats=context_stats,
         assessment=_assess(subject, subject_type),
         enrichment=_WAVE2_ENRICHMENT_GAP,
@@ -2291,12 +2318,22 @@ async def run_investigate(params: InvestigateParams) -> Investigation:
     summary: IncidentSummary | FeatureGap
     summary_incid = params.incident_id
     gap_reason = f"alert {params.alert_id} is not attached to any incident; nothing to summarize"
+    if triage.incidents_truncated:
+        gap_reason = (
+            f"alert {params.alert_id} is not attached to any of the first "
+            f"{_CONTEXT_INCIDENT_LIMIT} incidents returned for the window; the incident "
+            "page filled and the rest were not checked; nothing to summarize"
+        )
     if summary_incid is None and triage.related_unverified:
         # 'related' is the context window's incidents, not the alert's (#204).
+        listed = (
+            f"the first {_CONTEXT_INCIDENT_LIMIT} incidents returned for the window"
+            if triage.incidents_truncated
+            else "the incidents of the context window"
+        )
         gap_reason = (
             f"alert {params.alert_id} has no verified incident: the attachment lookups "
-            "failed, so 'related' lists the incidents of the context window, not the "
-            "alert's; none is summarized"
+            f"failed, so 'related' lists {listed}, not the alert's; none is summarized"
         )
     elif summary_incid is None:
         related_incids = [
