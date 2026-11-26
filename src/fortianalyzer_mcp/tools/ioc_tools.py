@@ -407,21 +407,25 @@ async def run_and_wait_ioc_rescan(
                 raw_pct = status_result.get("percentage", status_result.get("percent", 0))
                 # FAZ can send a null percentage; treat anything non-numeric as 0.
                 percentage = raw_pct if isinstance(raw_pct, (int, float)) else 0
+                # The spelling of a failed state was not measured, so it is
+                # compared in lower case, and before the percentage: a failed
+                # rescan can report 100 (#204).
+                state_key = str(state or "").lower()
 
-                if state in ("done", "completed") or percentage >= 100:
+                if state_key in ("error", "failed"):
+                    return {
+                        "status": "error",
+                        "tid": tid,
+                        "message": f"IOC rescan failed with state: {state}",
+                        "data": status_result,
+                    }
+
+                if state_key in ("done", "completed") or percentage >= 100:
                     return {
                         "status": "success",
                         "tid": tid,
                         "adom": adom,
                         "time_range": tr,
-                        "data": status_result,
-                    }
-
-                if state in ("error", "failed"):
-                    return {
-                        "status": "error",
-                        "tid": tid,
-                        "message": f"IOC rescan failed with state: {state}",
                         "data": status_result,
                     }
 
