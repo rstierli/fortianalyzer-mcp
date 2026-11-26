@@ -1281,6 +1281,43 @@ def _risk_band(score: int) -> str:
     return "low"
 
 
+#: FortiView top-threats rows carry ``threatlevel`` (1 to 4) and ``level_s``
+#: (Low, Medium, High, Critical) and no ``severity``: measured on 7.6.8 and
+#: 8.0.2 (#204). The live 7.6.7 capture in the tests pairs "3" with "High".
+_THREAT_LEVELS = {"1": "low", "2": "medium", "3": "high", "4": "critical"}
+
+
+def _threat_level_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Threat count per lowercased level: ``severity``, else ``level_s``, else ``threatlevel``."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        level = row.get("severity") or row.get("level_s")
+        if not level:
+            level = _THREAT_LEVELS.get(str(row.get("threatlevel")).strip())
+        label = str(level or "unknown").lower()
+        counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
+def _threat_view_pivot(epip: object) -> str | None:
+    """``srcip==<address>/<prefix>`` for the top-threats view, or None.
+
+    The view rejects a bare IPv4 address on 7.6.8 ("Cannot parse IPv6"),
+    matches nothing for a quoted one, and reads ``<address>/32`` on 7.6.8 and
+    8.0.2 (#204). The value is parsed as an address and written unquoted, so
+    nothing but an address reaches the clause. None when ``epip`` is not one.
+    """
+    import ipaddress
+
+    try:
+        address = ipaddress.ip_address(str(epip).strip())
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id:
+        return None
+    return f"srcip=={address}/{address.max_prefixlen}"
+
+
 def _severity_points(counts: dict[str, int], points: dict[str, int]) -> int:
     """min(100, sum of points per severity count) over the scoring severities."""
     return min(100, sum(value * counts.get(severity, 0) for severity, value in points.items()))
@@ -1949,6 +1986,7 @@ async def run_risk_assessment(params: RiskAssessmentParams) -> RiskAssessmentRes
     vuln_epids: list[int] = []
     entity_filter: str | None = None
     entity_filter_gap: str | None = None
+    threat_filter: str | None = None
     if params.epid is not None:
         eps_res, err = await _call(
             get_endpoints,
@@ -1972,6 +2010,7 @@ async def run_risk_assessment(params: RiskAssessmentParams) -> RiskAssessmentRes
             entity_filter, gap = _record_pivot("srcip", epip, "epip")
             if gap:
                 entity_filter_gap = f"endpoint {params.epid}: {gap}"
+            threat_filter = _threat_view_pivot(epip)
         else:
             entity_filter_gap = f"endpoint {params.epid} carries no 'epip'"
     else:
@@ -2056,7 +2095,7 @@ async def run_risk_assessment(params: RiskAssessmentParams) -> RiskAssessmentRes
             sort_by=VIEW_SORT_DEFAULTS["top-threats"],
             adom=params.adom,
             time_range=params.time_range,
-            filter=entity_filter,
+            filter=threat_filter or entity_filter,
             limit=100,
             fields=["*"],
         )
@@ -2064,7 +2103,14 @@ async def run_risk_assessment(params: RiskAssessmentParams) -> RiskAssessmentRes
             warnings.append(f"threat dimension unavailable ({err}); left out of the composite")
         else:
             threat_available = True
-            threat_counts = _severity_counts(_records(threats_res.get("data")))
+            threat_rows = _records(threats_res.get("data"))
+            threat_counts = _threat_level_counts(threat_rows)
+            if threat_counts.get("unknown"):
+                warnings.append(
+                    f"threat dimension: {threat_counts['unknown']} of {len(threat_rows)} "
+                    "top-threats rows carry no threat level (severity, level_s or "
+                    "threatlevel); they count as 'unknown' and add nothing to the score"
+                )
     threat_sub = _severity_points(threat_counts, _THREAT_POINTS)
 
     failures = 0

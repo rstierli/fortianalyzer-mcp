@@ -818,7 +818,9 @@ class RiskAssessmentResult(BaseModel):
     - vulnerability = min(100, critical*25 + high*10 + medium*3 + low*1)
       over CVE severity counts for the entity's endpoint(s)
     - threat = min(100, critical*25 + high*10 + medium*3) over threat
-      detections tied to the entity in the window
+      detections tied to the entity in the window, by the level a
+      top-threats row carries: ``severity``, else ``level_s``, else
+      ``threatlevel`` 1 to 4
     - auth_failure = min(100, failures*5) over the failed logins in the event
       log tied to the entity in the window. ``failed_login_clause`` is the
       clause that decides what a failed login is
