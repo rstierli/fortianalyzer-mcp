@@ -3312,7 +3312,9 @@ def _root_cause_chain(triage: TriageResult) -> RootCause | FeatureGap:
                 RootCauseEvent(timestamp=subj_ts, source="alert", reference=ref, description=desc)
             )
 
-    for rel in triage.related:
+    # An unverified 'related' holds the context window's incidents, not the
+    # subject's, so none of them belongs on the chain (#204).
+    for rel in [] if triage.related_unverified else triage.related:
         if not isinstance(rel, dict):
             continue
         rel_ts = rel.get("timestamp") or rel.get("alerttime") or rel.get("createtime")
@@ -3666,6 +3668,12 @@ async def run_investigate_deep(params: DeepInvestigateParams) -> DeepInvestigati
         )
         warnings.extend(f"base: {w}" for w in base.warnings)
         root_cause = _root_cause_chain(base.triage)
+        if base.triage.related_unverified:
+            warnings.append(
+                f"root cause: the {len(base.triage.related)} context incidents are left "
+                f"off the chain, because their link to alert {params.alert_id} is "
+                "unverified (the attachment lookups failed)"
+            )
         # Forward pass reuses the entity ids the base triage already resolved.
         carriers = [base.triage.subject]
         if base.triage.subject_details is not None:
