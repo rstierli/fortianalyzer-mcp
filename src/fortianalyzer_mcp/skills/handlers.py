@@ -555,6 +555,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
     warnings: list[str] = []
     triggering_logs: list[dict[str, Any]] = []
     related: list[dict[str, Any]] = []
+    related_unverified = False
 
     if params.alert_id:
         subject_type = "alert"
@@ -686,8 +687,10 @@ async def run_triage(params: TriageParams) -> TriageResult:
                     failed = sum(1 for _, check_err in checks if check_err is not None)
                     if failed == len(candidates):
                         # Attachments wholly unavailable: keep the old
-                        # (noisy but honest) fallback.
+                        # (noisy but honest) fallback, marked so that no
+                        # composing skill takes it for the alert's incidents.
                         related = candidates
+                        related_unverified = True
                         warnings.append(
                             "alert carries no incident linkage field and attachment "
                             "lookups failed; 'related' lists all incidents in the "
@@ -767,6 +770,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
         subject_details=subject_details,
         triggering_logs=triggering_logs,
         related=related,
+        related_unverified=related_unverified,
         context_stats=context_stats,
         assessment=_assess(subject, subject_type),
         enrichment=_WAVE2_ENRICHMENT_GAP,
@@ -2286,7 +2290,15 @@ async def run_investigate(params: InvestigateParams) -> Investigation:
     # alert is attached to (resolved authoritatively by triage).
     summary: IncidentSummary | FeatureGap
     summary_incid = params.incident_id
-    if summary_incid is None:
+    gap_reason = f"alert {params.alert_id} is not attached to any incident; nothing to summarize"
+    if summary_incid is None and triage.related_unverified:
+        # 'related' is the context window's incidents, not the alert's (#204).
+        gap_reason = (
+            f"alert {params.alert_id} has no verified incident: the attachment lookups "
+            "failed, so 'related' lists the incidents of the context window, not the "
+            "alert's; none is summarized"
+        )
+    elif summary_incid is None:
         related_incids = [
             str(rel["incid"])
             for rel in triage.related
@@ -2299,9 +2311,7 @@ async def run_investigate(params: InvestigateParams) -> Investigation:
                 f"summarizing incident {summary_incid}"
             )
     if summary_incid is None:
-        summary = FeatureGap(
-            reason=f"alert {params.alert_id} is not attached to any incident; nothing to summarize"
-        )
+        summary = FeatureGap(reason=gap_reason)
     else:
         try:
             summary = await run_incident_summary(

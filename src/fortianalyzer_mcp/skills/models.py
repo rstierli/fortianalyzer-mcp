@@ -376,6 +376,12 @@ class TriageResult(BaseModel):
         default_factory=list,
         description="Related objects (incidents for an alert; alerts for an incident), verbatim",
     )
+    related_unverified: bool = Field(
+        default=False,
+        description="True when the alert carries no incident linkage and every "
+        "attachment lookup failed: related then lists the incidents of the context "
+        "window, not the ones the alert is attached to",
+    )
     context_stats: dict[str, Any] | None = Field(
         default=None, description="Alert/incident stats for the context window, verbatim"
     )
