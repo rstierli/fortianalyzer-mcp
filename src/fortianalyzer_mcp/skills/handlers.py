@@ -2800,7 +2800,7 @@ def _score_endpoint_anomaly(
     detections: list[dict[str, Any]] | FeatureGap,
     anomaly_percentile: float,
     alerts_truncated: bool,
-) -> tuple[bool, list[str]]:
+) -> tuple[bool | None, list[str]]:
     """Derive an endpoint's anomaly verdict + auditable basis.
 
     Percentile-first (never a fixed risk cut): an endpoint at or above the
@@ -2844,12 +2844,25 @@ def _score_endpoint_anomaly(
     else:
         basis.append("behavioural detections unavailable; that flag not applied")
 
-    return (any(flags), basis)
+    return (_anomaly_verdict(flags, detections), basis)
+
+
+def _anomaly_verdict(
+    flags: list[bool], detections: list[dict[str, Any]] | FeatureGap
+) -> bool | None:
+    """True when a flag fired; None when none did and the detections were not read.
+
+    A failed alert read is no negative, so without a flag that fired the
+    verdict is undetermined rather than normal (#204).
+    """
+    if any(flags):
+        return True
+    return False if isinstance(detections, list) else None
 
 
 def _score_enduser_anomaly(
     importance: Any, detections: list[dict[str, Any]] | FeatureGap, alerts_truncated: bool
-) -> tuple[bool, list[str]]:
+) -> tuple[bool | None, list[str]]:
     """Derive an end-user's anomaly verdict + basis (no risk_score exists).
 
     End-users carry no ``risk_score``, so the signal is ``importance`` +
@@ -2876,7 +2889,7 @@ def _score_enduser_anomaly(
     else:
         basis.append("behavioural detections unavailable; that flag not applied")
 
-    return (any(flags), basis)
+    return (_anomaly_verdict(flags, detections), basis)
 
 
 def _substring_clause(field: str, value: str, name: str) -> str:
@@ -3162,14 +3175,16 @@ def _hunt_headline(
         else:
             parts.append(f"sweep: {sweep.total_matches} matches across {searches} searches")
     if isinstance(behavior, EntityBehavior):
-        verdict = "ANOMALOUS" if behavior.anomalous else "normal"
+        verdict = {True: "ANOMALOUS", False: "normal", None: "undetermined"}[behavior.anomalous]
         pct = (
             f"{behavior.risk_percentile}th pct"
             if behavior.risk_percentile is not None
             else "no percentile"
         )
         detections = f"{behavior.detection_count} detections"
-        if behavior.alerts_truncated:
+        if isinstance(behavior.behavioral_detections, FeatureGap):
+            detections = "detections unavailable"
+        elif behavior.alerts_truncated:
             detections += f" in the first {_BEHAVIOR_ALERT_LIMIT} alerts"
         parts.append(f"behavior: {verdict} ({pct}, {detections})")
     return "; ".join(parts)

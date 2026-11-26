@@ -1250,7 +1250,11 @@ class EntityBehavior(BaseModel):
         "window were examined, so detection_count is a lower bound and zero "
         "detections is not a clean negative",
     )
-    anomalous: bool = Field(description="Derived anomaly verdict (percentile + vuln + detections)")
+    anomalous: bool | None = Field(
+        description="Derived anomaly verdict (percentile + vuln + detections). None "
+        "when no flag fired and the behavioural detections could not be read: the "
+        "verdict is then undetermined, not normal"
+    )
     anomaly_basis: list[str] = Field(
         description="Every observation the anomaly verdict was derived from"
     )
