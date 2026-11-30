@@ -21,6 +21,7 @@ import fortianalyzer_mcp.tools.fortiview_tools as fortiview_tools
 import fortianalyzer_mcp.tools.ioc_tools as ioc_tools
 import fortianalyzer_mcp.tools.log_tools as log_tools
 import fortianalyzer_mcp.tools.report_tools as report_tools
+from fortianalyzer_mcp.utils.errors import parse_faz_error
 
 CUSTOM_RANGE = "2024-01-01 00:00:00|2024-01-02 00:00:00"
 POLL_ERROR = "FortiAnalyzer API error -11: no permission"
@@ -197,6 +198,35 @@ class TestGetFortiviewData:
 
         assert first["tid"] == 4242
         assert second == {"status": "error", "message": "FortiAnalyzer login failed: Login fail"}
+
+    async def test_a_poll_refused_as_invalid_keeps_the_tid(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The client raises FortiAnalyzer's code -5 as a ValidationError. Its
+        answer, after the query was started, still names the query."""
+
+        class FetchRefused(FortiViewClient):
+            async def fortiview_fetch(self, **kwargs: Any) -> dict[str, Any]:
+                raise parse_faz_error(-5, "Invalid parameter", "GET /fortiview/run")
+
+        client = FetchRefused()
+        monkeypatch.setattr(fortiview_tools, "get_faz_client", lambda: client)
+
+        result = await fortiview_tools.get_fortiview_data(
+            view_name="top-sources", adom="root", time_range=CUSTOM_RANGE
+        )
+
+        assert client.runs == 1
+        assert result == {
+            "status": "error",
+            "error": "validation_error",
+            "message": "Invalid parameter (url: GET /fortiview/run)",
+            "operation": "get_fortiview_data",
+            "retry_count": 0,
+            "adom": "root",
+            "tid": 4242,
+            "view_name": "top-sources",
+        }
 
     async def test_query_logs_group_by_keeps_its_error_envelope(
         self, monkeypatch: pytest.MonkeyPatch

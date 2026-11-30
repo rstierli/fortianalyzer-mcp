@@ -484,11 +484,15 @@ async def get_fortiview_data(
         )
 
     except ValidationError as e:
+        # FortiAnalyzer's code -5 is raised as ValidationError too, so this
+        # can come after the query was started.
+        started_ids = {"tid": started["tid"], "view_name": view_name} if started else {}
         return error_response(
             error="validation_error",
             message=e,
             operation="get_fortiview_data",
             adom=adom,
+            **started_ids,
         )
     except Exception as e:
         logger.error(f"Failed to get FortiView data: {e}")
