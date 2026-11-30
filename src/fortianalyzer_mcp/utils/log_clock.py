@@ -72,7 +72,7 @@ class AnchorResult:
     anchor: datetime  # naive, FAZ-local "now" to end relative windows on
     source: str  # logfiles_state | logstats | faz_tz | naive
     timezone: str  # FAZ system tz name, or "unknown"
-    clock_skew_seconds: int | None  # anchor - faz_now, when measurable
+    clock_skew_seconds: int | None  # anchor - faz_now as instants, when measurable
     zone: ZoneInfo | None = None  # the FAZ system tz itself, when known
     warning: str | None = None  # a device name the probe could not scope (#204)
 
@@ -158,6 +158,20 @@ def _coerce_anchor_dt(value: Any, faz_tz: ZoneInfo | None) -> datetime | None:
     return None
 
 
+def _instant(value: datetime, faz_tz: ZoneInfo | None) -> datetime:
+    """The instant a naive FAZ-local time names, as UTC; unchanged with no zone.
+
+    Two wall-clock times differ by the shift across a daylight saving change,
+    and aware times that share a tzinfo still compare as wall clock, so both
+    sides go to UTC (#204). A time from an epoch keeps the fold that marks
+    the second pass of a repeated hour. A local time string has fold 0, so in
+    the repeated hour it is read as the first pass, the earlier instant.
+    """
+    if faz_tz is None:
+        return value
+    return value.replace(tzinfo=faz_tz).astimezone(UTC)
+
+
 def _extract_latest_anchor(obj: Any, faz_tz: ZoneInfo | None) -> datetime | None:
     """Walk a logview response and return the newest anchorable timestamp."""
     best: datetime | None = None
@@ -174,7 +188,9 @@ def _extract_latest_anchor(obj: Any, faz_tz: ZoneInfo | None) -> datetime | None
                 normalized = str(key).replace("-", "").replace("_", "").lower()
                 if normalized in _ANCHOR_TIME_KEYS:
                     candidate = _coerce_anchor_dt(val, faz_tz)
-                    if candidate is not None and (best is None or candidate > best):
+                    if candidate is not None and (
+                        best is None or _instant(candidate, faz_tz) > _instant(best, faz_tz)
+                    ):
                         best = candidate
         elif isinstance(cur, list):
             stack.extend(cur)
@@ -190,7 +206,8 @@ def window_ahead_warning(clock_skew_seconds: int | None, timezone: str) -> str |
     """The advisory for a relative window that ends ahead of the clock, or None.
 
     ``clock_skew_seconds`` is the anchor minus this server's clock read in the
-    FortiAnalyzer timezone; nothing here reads the appliance's own clock.
+    FortiAnalyzer timezone, both as instants; nothing here reads the
+    appliance's own clock.
     With the timezone unknown the anchor is naive UTC and the clock is local
     time, so the difference is this server's UTC offset and says nothing.
     """
@@ -269,7 +286,7 @@ async def detect_logview_anchor(
         if not _is_plausible(anchor, faz_now):
             logger.debug(f"Clock probe {source} anchor {anchor} implausible; skipping")
             continue
-        skew = int((anchor - faz_now).total_seconds())
+        skew = int((_instant(anchor, faz_tz) - _instant(faz_now, faz_tz)).total_seconds())
         logger.info(f"LogView clock anchored via {source}: {anchor} (skew {skew}s)")
         return AnchorResult(
             anchor=anchor,
