@@ -170,6 +170,34 @@ class TestGetFortiviewData:
 
         assert result == {"status": "error", "message": "run refused"}
 
+    async def test_a_shared_error_does_not_carry_another_calls_tid(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The client raises one exception object to every caller queued
+        behind a failed connect (``ensure_connected``). The tid one call
+        started must not reach the answer of a call that started nothing."""
+        shared = RuntimeError("FortiAnalyzer login failed: Login fail")
+
+        class FetchFails(FortiViewClient):
+            async def fortiview_fetch(self, **kwargs: Any) -> dict[str, Any]:
+                raise shared
+
+        class RunFails(FortiViewClient):
+            async def fortiview_run(self, **kwargs: Any) -> dict[str, Any]:
+                raise shared
+
+        monkeypatch.setattr(fortiview_tools, "get_faz_client", lambda: FetchFails())
+        first = await fortiview_tools.get_fortiview_data(
+            view_name="top-sources", adom="root", time_range=CUSTOM_RANGE
+        )
+        monkeypatch.setattr(fortiview_tools, "get_faz_client", lambda: RunFails())
+        second = await fortiview_tools.get_fortiview_data(
+            view_name="top-destinations", adom="root", time_range=CUSTOM_RANGE
+        )
+
+        assert first["tid"] == 4242
+        assert second == {"status": "error", "message": "FortiAnalyzer login failed: Login fail"}
+
     async def test_query_logs_group_by_keeps_its_error_envelope(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
