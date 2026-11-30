@@ -1965,7 +1965,7 @@ def _validate_logfile_device(device: str) -> str:
 
 
 async def _device_serial(
-    client: FortiAnalyzerClient, adom: str, device: str
+    client: FortiAnalyzerClient, adom: str, device: str, warnings: list[str]
 ) -> str | dict[str, Any]:
     """Resolve a device to its serial, or return the error response.
 
@@ -1976,14 +1976,31 @@ async def _device_serial(
     device can be named like one (``fwbranch0001``). A value that names no
     device and has that shape is the serial, uppercased as the appliance
     stores it (live 7.6.7 answers a lowercase devid with "not in the user
-    scope").
+    scope"). When the log statistics cannot be read, a value of that shape
+    is still searched as the serial, with a warning in ``warnings``; any
+    other value fails with the read's error.
 
     The errors carry the device under ``devname`` and the serials under
     ``candidates[].devid``, not only in ``message``. Masking types those keys,
     and what it masks there it also replaces in the message; a value only the
     message carried would leave in clear under FAZ_MASK_DEVICE_IDENTITY.
     """
-    stats = await client.get_logstats(adom=adom)
+    upper = device.upper()
+    serial_shaped = bool(
+        DEVICE_SERIAL_PATTERN.match(upper) or DEVICE_VM_SERIAL_PATTERN.match(upper)
+    )
+    try:
+        stats = await client.get_logstats(adom=adom)
+    except Exception as e:
+        if not serial_shaped:
+            raise
+        logger.warning(f"search_log_file: log statistics not read, device searched as serial: {e}")
+        warnings.append(
+            "The log statistics could not be read, so the device was not looked up by "
+            "name. It was searched as the serial it has the shape of; a device named "
+            "like that serial would not be found this way."
+        )
+        return upper
     data = stats.get("data") if isinstance(stats, dict) else None
     devices = data.get("devs") if isinstance(data, dict) else None
     serials = sorted(
@@ -2007,8 +2024,7 @@ async def _device_serial(
             devname=device,
             candidates=[{"devid": serial, "devname": device} for serial in serials],
         )
-    upper = device.upper()
-    if DEVICE_SERIAL_PATTERN.match(upper) or DEVICE_VM_SERIAL_PATTERN.match(upper):
+    if serial_shaped:
         return upper
     return error_response(
         error="device_not_found",
@@ -2124,7 +2140,7 @@ async def search_log_file(
         warnings.extend(projection_warnings)
 
         client = _get_client()
-        serial = await _device_serial(client, adom, device)
+        serial = await _device_serial(client, adom, device, warnings)
         if isinstance(serial, dict):
             return serial
 

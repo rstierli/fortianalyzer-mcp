@@ -122,6 +122,36 @@ async def test_a_serial_no_device_is_named_after_is_searched_as_the_serial() -> 
     assert client.search_logfiles.await_args.kwargs["devid"] == "FWBRANCH0001"
 
 
+#: The log statistics read refused, as a user without logview rights sees it.
+STATS_REFUSED = RuntimeError("No permission for the resource")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed", [HA_A, HA_A.lower()])
+async def test_a_serial_is_searched_when_the_log_statistics_cannot_be_read(typed: str) -> None:
+    """A serial needed no lookup before #187; a refused read must not stop it."""
+    client = _client()
+    client.get_logstats = AsyncMock(side_effect=STATS_REFUSED)
+
+    result = await _search(client, device=typed)
+
+    assert result["status"] == "success", result
+    assert client.search_logfiles.await_args.kwargs["devid"] == HA_A
+    assert any("not looked up by name" in w for w in result["warnings"]), result["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_a_name_is_an_error_when_the_log_statistics_cannot_be_read() -> None:
+    client = _client()
+    client.get_logstats = AsyncMock(side_effect=STATS_REFUSED)
+
+    result = await _search(client, device="hub")
+
+    assert result["error"] == "faz_operation_failed"
+    assert "No permission" in result["message"]
+    client.search_logfiles.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_ha_name_is_refused_with_its_members_as_candidates() -> None:
     client = _client()
