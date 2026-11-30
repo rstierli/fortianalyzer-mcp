@@ -1232,6 +1232,17 @@ class TestResolvedLiteralEscaping:
 
         assert out == 'msg like "%100\\% /a\\\\b%"'
 
+    def test_like_writes_a_reassembled_url_as_resolved_beside_the_callers_escapes(
+        self, unmasker: ArgUnmasker, engine: FPEEngine
+    ):
+        """A URL is put back together from its parts, an IPv6 host in
+        brackets, so its pieces do not rebuild it in place."""
+        token = engine.mint("ipv6", "2001:db8::1")
+
+        out = unmasker.unmask_filter(f'url like "%http://{token}/a\\_b%"')
+
+        assert out == 'url like "%http://[2001:db8::1]/a\\_b%"'
+
     async def test_query_logs_sends_the_callers_escapes_as_written(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path, engine: FPEEngine
     ):
