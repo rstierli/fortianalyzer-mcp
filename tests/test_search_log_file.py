@@ -122,6 +122,67 @@ async def test_a_serial_no_device_is_named_after_is_searched_as_the_serial() -> 
     assert client.search_logfiles.await_args.kwargs["devid"] == "FWBRANCH0001"
 
 
+#: A device that logs under another device's serial as its name.
+NAMED_AFTER_HUB = "FGVMMLTM00000005"
+
+
+def _with_devs(client: MagicMock, *extra: dict[str, str]) -> None:
+    devs = [*STATS["data"]["devs"], *extra]
+    client.get_logstats = AsyncMock(return_value={"data": {"devs": devs}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", [str.upper, str.lower], ids=["upper", "lower"])
+async def test_a_serial_that_is_another_devices_name_is_refused(spelling: Any) -> None:
+    """Neither reading is picked: the name went first and searched the other device."""
+    client = _client()
+    _with_devs(client, {"devid": NAMED_AFTER_HUB, "devname": spelling(HUB)})
+
+    result = await _search(client, device=spelling(HUB))
+
+    assert result["error"] == "validation_error", result
+    assert "name of another" in result["message"]
+    assert sorted((c["devid"], c["devname"]) for c in result["candidates"]) == [
+        (HUB, "hub"),
+        (NAMED_AFTER_HUB, spelling(HUB)),
+    ]
+    client.get_logstats.assert_awaited_once()
+    client.search_logfiles.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_device_named_after_its_own_serial_is_searched() -> None:
+    """A FortiGate's default hostname is its serial: one device, no ambiguity."""
+    own = "FGVMMLTM00000006"
+    client = _client()
+    _with_devs(client, {"devid": own, "devname": own})
+
+    result = await _search(client, device=own)
+
+    assert result["status"] == "success", result
+    assert client.search_logfiles.await_args.kwargs["devid"] == own
+    assert result["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_an_ha_pair_named_after_a_members_serial_searches_that_member() -> None:
+    """The member's serial is the only value that can name it, so it is not
+    refused as ambiguous; the warning says the name is shared."""
+    member_a, member_b = "FGVMMLTM00000007", "FGVMMLTM00000008"
+    client = _client()
+    _with_devs(
+        client,
+        {"devid": member_a, "devname": member_a},
+        {"devid": member_b, "devname": member_a},
+    )
+
+    result = await _search(client, device=member_a)
+
+    assert result["status"] == "success", result
+    assert client.search_logfiles.await_args.kwargs["devid"] == member_a
+    assert any("also the name" in w for w in result["warnings"]), result["warnings"]
+
+
 #: The log statistics read refused, as a user without logview rights sees it.
 STATS_REFUSED = RuntimeError("No permission for the resource")
 
@@ -437,3 +498,16 @@ class TestMasking:
         result = await _search(_client(), device="branch-fw")
         masked = OutputMasker(engine, mask_device_identity=True).mask_result(result)
         assert "branch-fw" not in str(masked)
+
+    @pytest.mark.asyncio
+    async def test_a_serial_named_by_another_leaks_neither_device(self, engine: FPEEngine) -> None:
+        """The same string sits under devname and under candidates[].devid."""
+        client = _client()
+        _with_devs(client, {"devid": NAMED_AFTER_HUB, "devname": HUB})
+        result = await _search(client, device=HUB)
+        masked = OutputMasker(engine, mask_device_identity=True).mask_result(result)
+        assert masked["error"] == "validation_error"
+        text = str(masked)
+        assert HUB not in text and HUB.lower() not in text
+        assert NAMED_AFTER_HUB not in text
+        assert "'hub'" not in text

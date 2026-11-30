@@ -1980,6 +1980,12 @@ async def _device_serial(
     is still searched as the serial, with a warning in ``warnings``; any
     other value fails with the read's error.
 
+    A value that is the serial of a device logging here and also the name of
+    other devices is refused as a validation error with both sides as
+    candidates: neither reading is picked. When the device with that serial
+    is one of those named so (an HA pair named after a member), the serial is
+    searched, with a warning: no other value could name that member.
+
     The errors carry the device under ``devname`` and the serials under
     ``candidates[].devid``, not only in ``message``. Masking types those keys,
     and what it masks there it also replaces in the message; a value only the
@@ -2010,6 +2016,31 @@ async def _device_serial(
             if isinstance(d, dict) and d.get("devname") == device and d.get("devid")
         }
     )
+    if serial_shaped and serials and upper not in serials:
+        holders = [d for d in devices or [] if isinstance(d, dict) and str(d.get("devid")) == upper]
+        if holders:
+            holder_names = sorted({str(d["devname"]) for d in holders if d.get("devname")})
+            return error_response(
+                error="validation_error",
+                message=(
+                    f"Device '{device}' is the serial of one device and the name of another "
+                    f"in ADOM '{adom}'. Pass the name of the device with that serial, or the "
+                    "serial of the device with that name; both are in candidates."
+                ),
+                operation="search_log_file",
+                adom=adom,
+                devname=device,
+                candidates=[
+                    *({"devid": upper, "devname": name} for name in holder_names),
+                    *({"devid": serial, "devname": device} for serial in serials),
+                ],
+            )
+    if serial_shaped and upper in serials and len(serials) > 1:
+        warnings.append(
+            "The serial is also the name other devices log under, as for an HA pair "
+            "named after a member: it was searched as that member's serial."
+        )
+        return upper
     if len(serials) == 1:
         return serials[0]
     if serials:
