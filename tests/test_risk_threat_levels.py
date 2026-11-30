@@ -152,3 +152,14 @@ async def test_an_ipv6_endpoint_is_asked_as_128(monkeypatch: pytest.MonkeyPatch)
 
     (run,) = faz.runs
     assert run["filter"] == "srcip==2001:db8::10/128"
+
+
+async def test_an_address_with_a_scope_id_is_not_written_as_a_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``%eth0`` is not part of the address, so no ``/128`` clause is written.
+    The view is asked with the value as the auth-failure search writes it."""
+    _, faz, _ = await _assess(monkeypatch, [_row(level_s="High")], epip="fe80::1%eth0")
+
+    (run,) = faz.runs
+    assert run["filter"] == 'srcip=="fe80::1%eth0"'
