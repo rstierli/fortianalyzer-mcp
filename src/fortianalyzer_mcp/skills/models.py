@@ -12,7 +12,7 @@ validation error instead of a silent no-op.
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 #: Version of the skill output schemas. Bumped only on breaking contract
 #: changes; additive fields do not bump it.
@@ -1009,7 +1009,8 @@ class HuntParams(BaseModel):
         default=None,
         min_length=1,
         description="A raw FAZ filter expression to sweep on (hypothesis hunt). "
-        "Passed to the log sweep verbatim — the caller owns its correctness.",
+        "Passed to the log sweep as written, without its surrounding "
+        "whitespace. The caller owns its correctness.",
     )
     ttp: str | None = Field(
         default=None,
@@ -1070,6 +1071,18 @@ class HuntParams(BaseModel):
         "available. Estate-scale denominators only — never a per-entity "
         "baseline; degrades to a gap when unavailable.",
     )
+
+    @field_validator("filter")
+    @classmethod
+    def _filter_not_blank(cls, value: str | None) -> str | None:
+        # min_length lets a filter of whitespace only through, and it was
+        # then sent as the sweep filter.
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("filter is blank: pass a FAZ filter expression or leave it out")
+        return value
 
     @model_validator(mode="after")
     def _exactly_one_subject(self) -> "HuntParams":

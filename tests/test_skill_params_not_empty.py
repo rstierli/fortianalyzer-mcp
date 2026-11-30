@@ -39,11 +39,20 @@ def _ok(**fields: Any) -> dict[str, Any]:
     ("skill", "params", "field"),
     [
         ("hunt", {"filter": ""}, "filter"),
+        ("hunt", {"filter": " "}, "filter"),
+        ("hunt", {"filter": "\t\n"}, "filter"),
         ("hunt", {"filter": "srcip==192.0.2.7", "sweep_logtypes": []}, "sweep_logtypes"),
         ("investigate_deep", {"entity": "epid:1001", "impact_logtypes": []}, "impact_logtypes"),
         ("asset_lookup", {"epids": []}, "epids"),
     ],
-    ids=["hunt filter", "hunt sweep_logtypes", "investigate_deep impact_logtypes", "asset epids"],
+    ids=[
+        "hunt filter",
+        "hunt filter space",
+        "hunt filter whitespace",
+        "hunt sweep_logtypes",
+        "investigate_deep impact_logtypes",
+        "asset epids",
+    ],
 )
 async def test_an_empty_selector_is_refused_before_any_read(
     skill: str, params: dict[str, Any], field: str
@@ -87,3 +96,17 @@ async def test_a_selector_with_one_entry_or_none_still_runs(
         result = await faz_skill(skill=skill, params=params)
 
     assert result["status"] == "success", result
+
+
+async def test_a_hunt_filter_is_sent_without_its_surrounding_whitespace() -> None:
+    with (
+        patch(QUERY_LOGS, autospec=True, return_value=_ok(tid=1, logs=[], total=0)) as logs,
+        patch(GET_ALERTS, autospec=True, return_value=_ok(data=[])),
+        patch(GET_FORTIVIEW_DATA, autospec=True, return_value=_ok(data=[])),
+    ):
+        result = await faz_skill(
+            skill="hunt", params={"filter": " srcip==192.0.2.7\n", "sweep_logtypes": ["traffic"]}
+        )
+
+    assert result["status"] == "success", result
+    assert [c.kwargs["filter"] for c in logs.call_args_list] == ["srcip==192.0.2.7"]
