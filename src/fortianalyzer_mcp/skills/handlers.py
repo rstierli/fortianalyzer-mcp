@@ -581,6 +581,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
     related: list[dict[str, Any]] = []
     related_unverified = False
     incidents_truncated = False
+    attachments_truncated = False
 
     if params.alert_id:
         subject_type = "alert"
@@ -745,14 +746,37 @@ async def run_triage(params: TriageParams) -> TriageResult:
                                 f"{len(candidates)} context incidents; membership "
                                 "for those is unknown"
                             )
-                        if not related and incidents_truncated:
+                        # One page of attachments per incident: where it filled
+                        # without the alert, the alert may lie behind it (#204).
+                        unchecked = sum(
+                            1
+                            for attached, check_err, page_filled in checks
+                            if check_err is None
+                            and page_filled
+                            and not any(str(a.get("alertid")) == subject_id for a in attached)
+                        )
+                        attachments_truncated = unchecked > 0
+                        if unchecked:
+                            warnings.append(
+                                f"alert {subject_id} is not among the first "
+                                f"{_ATTACHMENT_PAGE_LIMIT} attachments of {unchecked} of "
+                                f"the {len(candidates)} context incidents; their "
+                                "attachment pages filled and the rest were not checked, "
+                                "so membership for those is unknown"
+                            )
+                        if not related and unchecked and incidents_truncated:
+                            warnings.append(
+                                f"the incident page filled at limit {_CONTEXT_INCIDENT_LIMIT} "
+                                "and the incidents behind it were not checked"
+                            )
+                        elif not related and not unchecked and incidents_truncated:
                             warnings.append(
                                 f"alert {subject_id} is not attached to any of the first "
                                 f"{_CONTEXT_INCIDENT_LIMIT} incidents returned for the "
                                 "window; the incident page filled and the rest were not "
                                 "checked"
                             )
-                        elif not related:
+                        elif not related and not unchecked:
                             warnings.append(
                                 f"alert {subject_id} is not attached to any of the "
                                 f"{len(candidates)} incidents in the context window"
@@ -813,6 +837,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
         related=related,
         related_unverified=related_unverified,
         incidents_truncated=incidents_truncated,
+        attachments_truncated=attachments_truncated,
         context_stats=context_stats,
         assessment=_assess(subject, subject_type),
         enrichment=_WAVE2_ENRICHMENT_GAP,
@@ -2362,6 +2387,18 @@ async def run_investigate(params: InvestigateParams) -> Investigation:
             f"alert {params.alert_id} is not attached to any of the first "
             f"{_CONTEXT_INCIDENT_LIMIT} incidents returned for the window; the incident "
             "page filled and the rest were not checked; nothing to summarize"
+        )
+    if triage.attachments_truncated:
+        # An incident whose attachment page filled may hold the alert (#204).
+        also = (
+            "; the incident page filled too, and the incidents behind it were not checked"
+            if triage.incidents_truncated
+            else ""
+        )
+        gap_reason = (
+            f"alert {params.alert_id} is not among the first {_ATTACHMENT_PAGE_LIMIT} "
+            "attachments of the context incidents whose attachment page filled, and the "
+            f"rest were not checked{also}; nothing to summarize"
         )
     if summary_incid is None and triage.related_unverified:
         # 'related' is the context window's incidents, not the alert's (#204).

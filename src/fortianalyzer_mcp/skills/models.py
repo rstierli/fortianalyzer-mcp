@@ -393,6 +393,13 @@ class TriageResult(BaseModel):
         "against was full (50): only the first 50 incidents returned for the window "
         "were checked, so an empty related is not a clean negative",
     )
+    attachments_truncated: bool = Field(
+        default=False,
+        description="True when the attachment page (200) of one or more context "
+        "incidents filled without the alert on it: the rest of their attachments were "
+        "not checked, so their membership is unknown. related lists only the incidents "
+        "the alert was found on, so an empty related is not a clean negative",
+    )
     context_stats: dict[str, Any] | None = Field(
         default=None, description="Alert/incident stats for the context window, verbatim"
     )
