@@ -260,7 +260,7 @@ async def _fetch_attached_alerts(
     incid: str,
     limit: int = _ATTACHMENT_PAGE_LIMIT,
     warnings: list[str] | None = None,
-) -> tuple[list[dict[str, Any]], str | None]:
+) -> tuple[list[dict[str, Any]], str | None, bool]:
     """Alerts attached to an incident, via incident attachments.
 
     FAZ associates alerts with incidents through incident *attachments*
@@ -271,9 +271,11 @@ async def _fetch_attached_alerts(
 
     This is a thin read-only ``client.get()`` wrapper as sanctioned by
     RFC #44's constraints; it lives here pending the RFC's open question
-    on reader placement. Returns ``(alerts, None)`` or ``([], reason)``.
-    When ``warnings`` is given, a full attachment page appends a truncation
-    warning to it.
+    on reader placement. Returns ``(alerts, None, page_filled)`` or
+    ``([], reason, False)``. ``page_filled`` is True when the rows read,
+    alert events or not, filled the page at ``limit``, so more may be
+    attached. When ``warnings`` is given, a full page also appends a
+    truncation warning to it.
     """
     from fortianalyzer_mcp.api.client import API_VERSION
     from fortianalyzer_mcp.server import get_faz_client
@@ -283,7 +285,7 @@ async def _fetch_attached_alerts(
         adom_validated = validate_adom(adom or get_default_adom())
         client = get_faz_client()
         if client is None:
-            return [], "FortiAnalyzer client not initialized"
+            return [], "FortiAnalyzer client not initialized", False
         res = await client.get(
             f"/incidentmgmt/adom/{adom_validated}/attachments",
             apiver=API_VERSION,
@@ -292,7 +294,7 @@ async def _fetch_attached_alerts(
             limit=limit,
         )
     except Exception as exc:
-        return [], redact(f"attachments lookup: {exc}")
+        return [], redact(f"attachments lookup: {exc}"), False
 
     records = _records(res)
     alerts: list[dict[str, Any]] = []
@@ -312,14 +314,15 @@ async def _fetch_attached_alerts(
             snapshot = raw
         snapshot.setdefault("alertid", rec.get("attachsrcid"))
         alerts.append(snapshot)
-    if warnings is not None and len(records) >= limit:
+    page_filled = len(records) >= limit
+    if warnings is not None and page_filled:
         # A full page means FAZ may hold more attachments than we asked for;
         # say so rather than presenting a truncated set as complete.
         warnings.append(
             f"incident {incid}: attachment page filled at limit {limit}; "
             "correlated alerts may be incomplete"
         )
-    return alerts, None
+    return alerts, None, page_filled
 
 
 # --------------------------------------------------------------------- #
@@ -372,7 +375,9 @@ async def run_incidents(params: IncidentsParams) -> IncidentsResult:
             ]
         )
         indices_with_incid = [i for i, inc in enumerate(incidents) if inc.get("incid")]
-        for index, (attached, attach_err) in zip(indices_with_incid, attach_results, strict=True):
+        for index, (attached, attach_err, _) in zip(
+            indices_with_incid, attach_results, strict=True
+        ):
             if attach_err is not None:
                 attachments_failed = attach_err
             elif attached:
@@ -708,7 +713,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
                     checks = await _gather_bounded(
                         [_fetch_attached_alerts(params.adom, str(c["incid"])) for c in candidates]
                     )
-                    failed = sum(1 for _, check_err in checks if check_err is not None)
+                    failed = sum(1 for _, check_err, _ in checks if check_err is not None)
                     if failed == len(candidates):
                         # Attachments wholly unavailable: keep the old
                         # (noisy but honest) fallback, marked so that no
@@ -728,7 +733,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
                     else:
                         related = [
                             candidate
-                            for candidate, (attached, check_err) in zip(
+                            for candidate, (attached, check_err, _) in zip(
                                 candidates, checks, strict=True
                             )
                             if check_err is None
@@ -761,7 +766,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
         subject = _first_record(inc_res.get("data")) or {}
 
         incid = str(subject.get("incid") or params.incident_id)
-        related, attach_err = await _fetch_attached_alerts(params.adom, incid, warnings=warnings)
+        related, attach_err, _ = await _fetch_attached_alerts(params.adom, incid, warnings=warnings)
         if attach_err is not None or not related:
             if attach_err is not None:
                 warnings.append(
@@ -896,10 +901,12 @@ async def run_incident_summary(params: IncidentSummaryParams) -> IncidentSummary
     # Related alerts: incident attachments first, linkage keys as fallback.
     evidence: list[AlertEvidence] = []
     incid = str(incident.get("incid") or params.incident_id)
-    linked, attach_err = await _fetch_attached_alerts(params.adom, incid, warnings=warnings)
+    linked, attach_err, attach_page_filled = await _fetch_attached_alerts(
+        params.adom, incid, warnings=warnings
+    )
     # A full page of either read may hold back linked alerts, and neither
     # endpoint says so (#204). A full attachment page has its own warning.
-    alerts_found_is_lower_bound = len(linked) >= _ATTACHMENT_PAGE_LIMIT
+    alerts_found_is_lower_bound = attach_page_filled
     if attach_err is not None or not linked:
         if attach_err is not None:
             warnings.append(

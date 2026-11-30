@@ -105,8 +105,9 @@ async def _summary_from_scan(scanned: int, linked: int) -> dict[str, Any]:
     return reply["result"]
 
 
-async def _summary_from_attachments(attached: int) -> dict[str, Any]:
-    """The attachment route: the client's GET answers ``attached`` alertevent rows."""
+async def _summary_from_attachments(attached: int, other: int = 0) -> dict[str, Any]:
+    """The attachment route: the client's GET answers ``attached`` alertevent rows
+    and ``other`` rows that are not alert events."""
     records = [
         {
             "attachtype": "alertevent",
@@ -114,7 +115,7 @@ async def _summary_from_attachments(attached: int) -> dict[str, Any]:
             "data": json.dumps({"alertid": f"alert-{i}", "timestamp": 1704067000 + i}),
         }
         for i in range(attached)
-    ]
+    ] + [{"attachtype": "note", "attachsrcid": f"note-{i}", "data": "{}"} for i in range(other)]
     client = MagicMock()
     client.get = AsyncMock(return_value={"data": records})
     with (
@@ -144,6 +145,16 @@ async def test_a_full_attachment_page_makes_alerts_found_a_lower_bound() -> None
     result = await _summary_from_attachments(attached=200)
 
     assert result["counts"]["alerts_found"] == 200
+    assert result["alerts_found_is_lower_bound"] is True
+    assert ATTACHMENTS_FILLED in result["warnings"]
+
+
+async def test_a_full_attachment_page_is_counted_in_rows_read() -> None:
+    """The page fills at 200 rows read, alert events or not. 199 alerts on a full
+    page are still a lower bound."""
+    result = await _summary_from_attachments(attached=199, other=1)
+
+    assert result["counts"]["alerts_found"] == 199
     assert result["alerts_found_is_lower_bound"] is True
     assert ATTACHMENTS_FILLED in result["warnings"]
 
