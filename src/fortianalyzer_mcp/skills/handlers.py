@@ -2620,8 +2620,12 @@ def _as_int(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        # One leading minus at most, and isascii(): isdigit() alone passes
+        # digits int() cannot read (#204, as #187 did for entity ids).
+        digits = value.strip().removeprefix("-")
+        if digits.isascii() and digits.isdigit():
+            return int(value.strip())
     return None
 
 
