@@ -363,8 +363,10 @@ async def update_incident(
             - "response": In response
             - "closed": Incident closed
             - "cancelled": Incident cancelled
-        severity: New severity (optional)
+        severity: New severity (optional): "high", "medium" or "low"
         last_user: Username to stamp on the record as last editor (optional)
+
+        At least one of status, severity and last_user must be given.
 
     Returns:
         dict with update result
@@ -379,8 +381,19 @@ async def update_incident(
     try:
         adom = validate_adom(adom or get_default_adom())
         incident_id = validate_incident_id(incident_id)
+        # The client sends only the fields that are set; an update without
+        # one answered success and changed nothing (#204).
+        if status is None and severity is None and not last_user:
+            raise ValidationError("Nothing to update: pass status, severity or last_user.")
         if severity is not None:
             severity = validate_severity(severity)
+            if severity not in _VALID_INCIDENT_SEVERITIES:
+                valid = ", ".join(sorted(_VALID_INCIDENT_SEVERITIES))
+                return {
+                    "status": "error",
+                    "message": f"Validation error: Invalid severity '{severity}' for an "
+                    f"incident. Must be one of: {valid}",
+                }
         if status is not None:
             # Sent as checked, the way create_incident sends it (#187).
             status = status.strip().lower()
