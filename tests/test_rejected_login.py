@@ -347,9 +347,16 @@ async def test_a_page_at_login_is_named_for_what_it_is_not(
         b'{"result": null}',
         b"{}",
         b'{"result": []}',
-        b'{"error": {"code": -32600, "message": "Invalid request"}}',
+        b'{"error": {"message": "Invalid request"}}',
     ],
-    ids=["empty array", "null", "null result", "empty object", "empty result", "error object"],
+    ids=[
+        "empty array",
+        "null",
+        "null result",
+        "empty object",
+        "empty result",
+        "error object without a code",
+    ],
 )
 async def test_a_login_reply_without_a_result_status_is_named_for_what_it_is_not(
     wire: Wire, body: bytes, monkeypatch: pytest.MonkeyPatch
@@ -381,6 +388,65 @@ async def test_a_token_check_reply_without_a_result_status_is_named_too(
         "message": "Failed to connect to FortiAnalyzer: the reply to /sys/status was not "
         "FortiAnalyzer's JSON-RPC answer (its body is JSON without a result status)",
     }
+
+
+#: JSON-RPC error objects in answer to the login, and what a tool says.
+LOGIN_ERROR_OBJECTS = {
+    "refusing code": (
+        b'{"id": 1, "error": {"code": -22, "message": "Login fail"}}',
+        "FortiAnalyzer login failed: Login fail",
+    ),
+    "other code": (
+        b'{"id": 1, "error": {"code": -32600, "message": "Invalid request"}}',
+        "Failed to connect to FortiAnalyzer: FortiAnalyzer login failed with code -32600: "
+        "Invalid request",
+    ),
+    "message holding the password": (
+        b'{"id": 1, "error": {"code": -22, "message": "bad passwd password-for-tests"}}',
+        "FortiAnalyzer login failed: (message withheld)",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(LOGIN_ERROR_OBJECTS))
+async def test_a_json_rpc_error_object_at_the_login_is_fortianalyzers_answer(
+    wire: Wire, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read as the status of a refused login is, as the raw path reads one.
+    It was called "not FortiAnalyzer's JSON-RPC answer"."""
+    body, text = LOGIN_ERROR_OBJECTS[case]
+    wire.replies["sys/login/user"] = (200, body)
+    client = new_client("session")
+    monkeypatch.setattr(system_tools, "get_faz_client", lambda: client)
+    result = await system_tools.get_system_status()
+    assert result == {"status": "error", "message": text}
+
+
+async def test_a_refusing_code_in_an_error_object_is_an_authentication_error(wire: Wire) -> None:
+    wire.replies["sys/login/user"] = (
+        200,
+        b'{"id": 1, "error": {"code": -22, "message": "Login fail"}}',
+    )
+    with pytest.raises(AuthenticationError) as refused:
+        await new_client("session").connect()
+    assert str(refused.value) == "FortiAnalyzer login failed: Login fail"
+    assert refused.value.code == -22
+
+
+async def test_a_json_rpc_error_object_at_the_token_check_is_fortianalyzers_answer(
+    wire: Wire,
+) -> None:
+    """The token check fails closed on any code, as for a result status."""
+    wire.replies["/sys/status"] = (
+        200,
+        b'{"id": 1, "error": {"code": -11, "message": "No permission for the resource"}}',
+    )
+    with pytest.raises(AuthenticationError) as refused:
+        await new_client("token").connect()
+    assert str(refused.value) == (
+        "FortiAnalyzer token verification failed: No permission for the resource"
+    )
+    assert refused.value.code == -11
 
 
 @BOTH

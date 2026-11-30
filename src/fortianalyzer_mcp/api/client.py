@@ -341,6 +341,11 @@ class FortiAnalyzerClient:
                 except (FMGResponseNotFormedCorrect, FMGBaseException) as e:
                     if not self._is_unreadable_reply(e):
                         raise
+                    status = self._error_status(self._fmg)
+                    if status is not None:
+                        # A JSON-RPC error object: read as the status of a
+                        # refused login is.
+                        raise self._login_refusal(status) from e
                     raise ConnectionError(
                         "the reply to the login was not FortiAnalyzer's JSON-RPC answer "
                         "(its body is JSON without a result status)"
@@ -368,10 +373,14 @@ class FortiAnalyzerClient:
                     except (FMGResponseNotFormedCorrect, FMGBaseException) as e:
                         if not self._is_unreadable_reply(e):
                             raise
-                        raise ConnectionError(
-                            "the reply to /sys/status was not FortiAnalyzer's JSON-RPC answer "
-                            "(its body is JSON without a result status)"
-                        ) from e
+                        status = self._error_status(self._fmg)
+                        if status is None:
+                            raise ConnectionError(
+                                "the reply to /sys/status was not FortiAnalyzer's JSON-RPC "
+                                "answer (its body is JSON without a result status)"
+                            ) from e
+                        # A JSON-RPC error object: read as a status is.
+                        probe_code, probe = status["code"], {"status": status}
                     if probe_code != 0:
                         if not isinstance(probe, dict):
                             # pyfmg returns (100, <Response>) for a non-JSON body,
@@ -425,18 +434,33 @@ class FortiAnalyzerClient:
             result = result[0]
         status = result.get("status") if isinstance(result, dict) else None
         if isinstance(status, dict) and isinstance(status.get("code"), int) and status["code"]:
-            code = status["code"]
-            message = _status_text(
-                status.get("message", "no message"), (self.password, self.api_token)
-            )
-            if code in FortiAnalyzerClient._LOGIN_REJECTED_CODES:
-                return AuthenticationError(f"FortiAnalyzer login failed: {message}", code=code)
-            # Any other code, such as -1 for an internal error, says nothing
-            # about the credentials.
-            return ConnectionError(f"FortiAnalyzer login failed with code {code}: {message}")
+            return self._login_refusal(status)
         # No code that refuses the administrator, and yet no session: nothing
         # says the credentials are wrong.
         return ConnectionError("the login was answered without a session")
+
+    def _login_refusal(self, status: dict[str, Any]) -> FortiAnalyzerError:
+        """The error for a status with a non-zero code in answer to the login."""
+        code = status["code"]
+        message = _status_text(status.get("message", "no message"), (self.password, self.api_token))
+        if code in FortiAnalyzerClient._LOGIN_REJECTED_CODES:
+            return AuthenticationError(f"FortiAnalyzer login failed: {message}", code=code)
+        # Any other code, such as -1 for an internal error, says nothing
+        # about the credentials.
+        return ConnectionError(f"FortiAnalyzer login failed with code {code}: {message}")
+
+    @staticmethod
+    def _error_status(fmg: FortiManager) -> dict[str, Any] | None:
+        """The JSON-RPC error object pyFMG last parsed, when it has a non-zero code.
+
+        It is FortiAnalyzer's answer as a result status is, with a code and a
+        message, and the login and the token check read it the same way.
+        """
+        reply = fmg.req_resp_object.response_json
+        error = reply.get("error") if isinstance(reply, dict) else None
+        if isinstance(error, dict) and isinstance(error.get("code"), int) and error["code"]:
+            return error
+        return None
 
     async def disconnect(self) -> None:
         """Disconnect and cleanup resources.
