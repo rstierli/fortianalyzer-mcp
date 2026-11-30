@@ -177,10 +177,12 @@ log source and answering across that boundary would describe a population the
 caller did not ask about. There is no silent fallback, because a top-N over a
 sample reads as fact.
 
-`group_by` also cannot be combined with `filter`/`filters`: whether its
-underlying view applies a logview filter or silently ignores it is unverified,
-and an ignored filter would return an unfiltered top-N labelled exact. Use
-sample_by for a filtered breakdown.
+`group_by` takes `filters` only when every condition is on the field its view
+was measured to accept: the grouped field for srcip, dstip, policyid and
+dstcountry, threat for attack and threat, none for catdesc. Anything else, a
+raw `filter` string included, is refused with `unsupported_view_filter`: a
+view that ignored the filter would return an unfiltered top-N labelled exact.
+Use sample_by for any other filtered breakdown.
 
 `sample_by` takes a list, because one scan yields several independent
 breakdowns (not a cross-tab). It accepts derived dimensions too: "port" is
@@ -206,9 +208,10 @@ query budget.
   get_fortiview_data(view_name=...) when you want the view's own columns. Both
   are exact *unfiltered*; a filtered get_fortiview_data is not -- the view may
   ignore the filter without erroring and return an unfiltered top-N, which is
-  why group_by refuses a filter rather than forwarding one.
+  why group_by forwards only the filters named above.
 - "How much / top N" for any other dimension, for any logtype, or with a filter
-  -> query_logs(sample_by=["..."]). Bounded, and the response says so.
+  group_by does not take -> query_logs(sample_by=["..."]). Bounded, and the
+  response says so.
 - Per-policy breakdowns across several policies -> analyze_policy_traffic.
 - IPS/attack events, especially with PCAP -> search_ips_logs.
 - Unsure what is filterable -> get_log_fields(name_filter="...").

@@ -435,3 +435,79 @@ def test_the_exactness_split_is_stated(instructions: str) -> None:
     lowered = instructions.lower()
     assert "exact" in lowered
     assert "sample" in lowered
+
+
+def _readme() -> str:
+    """README.md with the blockquote markers taken off each line."""
+    import pathlib
+    import re
+
+    text = (pathlib.Path(__file__).resolve().parents[1] / "README.md").read_text()
+    return re.sub(r"^\s*>\s?", "", text, flags=re.MULTILINE)
+
+
+def test_the_group_by_filter_rule_matches_the_code(instructions: str) -> None:
+    """Four texts said group_by takes no filter at all (#204).
+
+    The code forwards `filters` when every condition is on a field the view
+    was measured to accept (VIEW_FILTER_FIELDS) and refuses the rest, a raw
+    `filter` string included. The dimensions whose view accepts something
+    other than the grouped field itself are derived from the code, and the
+    guide's paragraph that names the refusal code must name each of them
+    with its fields.
+    """
+    import pathlib
+
+    from fortianalyzer_mcp.query.groups import LOG_GROUP_SURFACES, VIEW_FILTER_FIELDS
+    from fortianalyzer_mcp.tools import fortiview_tools, log_tools
+
+    architecture = pathlib.Path(__file__).resolve().parents[1] / "docs" / "INTERNAL_ARCHITECTURE.md"
+    texts = {
+        "instructions": instructions,
+        "README.md": _readme(),
+        "INTERNAL_ARCHITECTURE.md": architecture.read_text(),
+        "query_logs": log_tools.query_logs.__doc__ or "",
+        "get_fortiview_data": fortiview_tools.get_fortiview_data.__doc__ or "",
+    }
+    for where, text in texts.items():
+        flat = " ".join(text.lower().split())
+        assert "cannot be combined with `filter`/`filters`" not in flat, where
+        assert "refuses a filter" not in flat, where
+        assert "`filter` must be absent" not in flat, where
+
+    paragraphs = [p for p in instructions.split("\n\n") if "unsupported_view_filter" in p]
+    assert len(paragraphs) == 1, "the guide must state the group_by filter rule once"
+    for dimension, surface in LOG_GROUP_SURFACES.items():
+        accepted = VIEW_FILTER_FIELDS.get(surface.view, frozenset())
+        if accepted != {dimension}:
+            assert dimension in paragraphs[0], dimension
+            missing = sorted(field for field in accepted if field not in paragraphs[0])
+            assert not missing, f"group_by={dimension} accepts {missing}"
+
+
+def test_the_readme_lists_only_the_group_by_dimensions_the_code_accepts() -> None:
+    """The README listed app, hostname and website, which are refused (#204)."""
+    import re
+
+    from fortianalyzer_mcp.query.groups import (
+        LOG_GROUP_SURFACES,
+        UnsupportedGroupDimension,
+        resolve_group_plan,
+    )
+
+    bullet = _readme().split("- `group_by=")[1].split("- `sample_by=")[0]
+    pairs = re.findall(r"`([a-z-]+)` → (.*?)[;.]", " ".join(bullet.split()))
+    served = {logtype for surface in LOG_GROUP_SURFACES.values() for logtype in surface.serves}
+    assert {logtype for logtype, _ in pairs} == served
+
+    for logtype, listed in pairs:
+        named = set(re.findall(r"`(\w+)`", listed))
+        refused = []
+        for name in sorted(named):
+            try:
+                resolve_group_plan(logtype, name)
+            except UnsupportedGroupDimension:
+                refused.append(name)
+        assert not refused, f"README lists refused group_by dimensions for {logtype}: {refused}"
+        expected = {d for d, surface in LOG_GROUP_SURFACES.items() if logtype in surface.serves}
+        assert expected <= named, f"README omits {sorted(expected - named)} for {logtype}"

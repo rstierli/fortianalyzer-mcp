@@ -601,11 +601,13 @@ async def query_logs(
             aggregates its own log source, so answering across that boundary
             would describe a different population than the logtype asked for.
             The answer is exact because the appliance counted it.
-            Cannot be combined with `filter`/`filters`: this server has not
-            verified that the underlying view applies a logview filter rather
-            than ignoring it, and a silently ignored filter would return an
-            unfiltered top-N under is_exact=true. Use sample_by for a filtered
-            breakdown.
+            Takes `filters` only when every condition is on the field its
+            view was measured to accept: the grouped field for srcip, dstip,
+            policyid and dstcountry, threat for attack and threat, none for
+            catdesc. Anything else, a raw `filter` string included, is
+            refused with error "unsupported_view_filter": a silently ignored
+            filter would return an unfiltered top-N under is_exact=true. Use
+            sample_by for any other filtered breakdown.
             `device` is honoured; any all-devices token ("All_FortiGate",
             "All_Device", ...) is translated to the one the view understands.
         sample_by: Return per-value counts for one or more dimensions from a
