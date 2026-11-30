@@ -287,7 +287,8 @@ async def detect_logview_anchor(
             continue
         if anchor is None:
             continue
-        if not _is_plausible(anchor, faz_now):
+        # The bound is real time, like the skew below (#204).
+        if not _is_plausible(_instant(anchor, faz_tz), _instant(faz_now, faz_tz)):
             logger.debug(f"Clock probe {source} anchor {anchor} implausible; skipping")
             continue
         skew = int((_instant(anchor, faz_tz) - _instant(faz_now, faz_tz)).total_seconds())

@@ -84,7 +84,7 @@ def _clear_registry():
     log_tools._SEARCH_REGISTRY.clear()
 
 
-async def _query(
+async def _query_any(
     monkeypatch: pytest.MonkeyPatch, now: datetime, etimes: list[Any]
 ) -> dict[str, Any]:
     class FrozenClock(datetime):
@@ -96,6 +96,13 @@ async def _query(
     monkeypatch.setattr(log_tools, "get_faz_client", lambda: ZurichFaz(etimes))
     result = await log_tools.query_logs(adom="root", time_range="1-hour")
     assert result["status"] == "success", result
+    return result
+
+
+async def _query(
+    monkeypatch: pytest.MonkeyPatch, now: datetime, etimes: list[Any]
+) -> dict[str, Any]:
+    result = await _query_any(monkeypatch, now, etimes)
     assert result["time_basis_source"] == "logfiles_state"
     return result
 
@@ -164,6 +171,37 @@ async def test_a_local_time_the_zone_cannot_place_is_skipped(
     result = await _query(monkeypatch, now, [_epoch(now) - 300, "0001-01-01 00:00:00"])
 
     assert result["clock_skew_seconds"] == -300
+
+
+# The anchor is accepted up to two days ahead. Across a clock change inside
+# those two days the bound is real time too, for an epoch and a local string.
+
+
+@pytest.mark.parametrize(
+    "etime",
+    [_epoch(_utc(2026, 10, 25, 10, 30)), "2026-10-25 11:30:00"],
+    ids=["epoch", "local string"],
+)
+async def test_a_log_2_days_30_min_ahead_is_rejected_across_the_autumn_change(
+    monkeypatch: pytest.MonkeyPatch, etime: Any
+) -> None:
+    result = await _query_any(monkeypatch, _utc(2026, 10, 23, 10, 0), [etime])
+
+    assert result["time_basis_source"] == "faz_tz"
+    assert result["clock_skew_seconds"] == 0
+
+
+@pytest.mark.parametrize(
+    "etime",
+    [_epoch(_utc(2026, 3, 29, 10, 30)), "2026-03-29 12:30:00"],
+    ids=["epoch", "local string"],
+)
+async def test_a_log_1_day_23_h_30_min_ahead_is_accepted_across_the_spring_change(
+    monkeypatch: pytest.MonkeyPatch, etime: Any
+) -> None:
+    result = await _query(monkeypatch, _utc(2026, 3, 27, 11, 0), [etime])
+
+    assert result["clock_skew_seconds"] == 171000
 
 
 # now (UTC), the lead a log stamped "2026-10-25 02:57:00" reads as
