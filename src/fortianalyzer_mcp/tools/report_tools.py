@@ -791,6 +791,9 @@ async def run_and_wait_report(
         ...     # Use get_report_data(tid=result['tid']) to download
     """
     tid: Any = None
+    # Every result that echoes ``layout``, and the error that carries the
+    # tid, also says which title ran.
+    layout_note: dict[str, Any] = {}
     try:
         adom = validate_adom(adom or get_default_adom())
         client = _get_client()
@@ -809,8 +812,8 @@ async def run_and_wait_report(
                     "message": f"Report layout '{layout}' not found. Use list_report_layouts() to see available reports.",
                 }
             logger.info(f"Found layout-id {layout_id} for '{layout}'")
-        # Every result that echoes ``layout`` also says which title ran.
-        layout_note: dict[str, Any] = {"warnings": layout_warnings} if layout_warnings else {}
+        if layout_warnings:
+            layout_note = {"warnings": layout_warnings}
 
         # Step 2: Look the layout's schedule up; it decides the form of the run.
         # A failed lookup says nothing about the layout, so nothing is started.
@@ -960,6 +963,7 @@ async def run_and_wait_report(
                     "error: look it up with get_running_reports() or "
                     f"fetch_report(tid='{tid}') before starting another."
                 ),
+                **layout_note,
             }
         return {"status": "error", "message": redact(str(e))}
 

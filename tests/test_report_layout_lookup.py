@@ -204,3 +204,22 @@ class TestMatchedTitle:
             "No layout is titled 'sd-wan'. Ran 'Secure SD-WAN Report' (layout-id 10), "
             "the first layout whose title contains it."
         ]
+
+    async def test_the_warning_stays_on_a_failed_poll(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class PollFails(FakeClient):
+            async def get_running_reports(self, adom: str) -> dict[str, Any]:
+                raise RuntimeError("FortiAnalyzer API error -11: no permission")
+
+        client = _use(monkeypatch, PollFails(LAYOUTS))
+
+        result = await report_tools.run_and_wait_report(layout="sd-wan", adom="root")
+
+        assert result["status"] == "error"
+        assert client.runs == [10]
+        assert result["tid"] == "tid-a2"
+        assert result["warnings"] == [
+            "No layout is titled 'sd-wan'. Ran 'Secure SD-WAN Report' (layout-id 10), "
+            "the first layout whose title contains it."
+        ]
