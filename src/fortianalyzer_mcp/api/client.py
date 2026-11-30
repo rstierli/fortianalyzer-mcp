@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -29,6 +30,35 @@ logger = logging.getLogger(__name__)
 
 # API Version for FortiAnalyzer 7.6.4
 API_VERSION = 3
+
+#: A surrogate code point. ``json.loads`` joins an escaped pair into one
+#: character, so one left in a parsed string has no partner.
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _without_lone_surrogates(reply: Any) -> Any:
+    """``reply`` with each lone surrogate in its keys and strings made U+FFFD.
+
+    ``json.loads`` makes a lone surrogate of an escape such as ``"\\ud800"``
+    that has no partner. A str can hold one and UTF-8 cannot encode it, so the
+    tool's result failed in the MCP encoder after the tool had returned, with
+    masking on or off. A reply without one is returned as it is.
+    """
+    if not isinstance(reply, dict | list | str) or not _SURROGATE_RE.search(
+        json.dumps(reply, ensure_ascii=False)
+    ):
+        return reply
+
+    def replaced(value: Any) -> Any:
+        if isinstance(value, str):
+            return _SURROGATE_RE.sub("\ufffd", value)
+        if isinstance(value, list):
+            return [replaced(item) for item in value]
+        if isinstance(value, dict):
+            return {replaced(key): replaced(item) for key, item in value.items()}
+        return value
+
+    return replaced(reply)
 
 
 def _start_daemon_call[T](
@@ -745,6 +775,7 @@ class FortiAnalyzerClient:
 
     def _handle_response(self, code: int, response: Any, operation: str = "operation") -> Any:
         """Handle pyfmg response and raise appropriate exceptions."""
+        response = _without_lone_surrogates(response)
         if code == 0:
             return response
 
@@ -830,7 +861,7 @@ class FortiAnalyzerClient:
             )
 
         try:
-            result = response.json()
+            result = _without_lone_surrogates(response.json())
         except json.JSONDecodeError as e:
             logger.error(f"Invalid JSON response: {response.text[:500]}")
             raise APIError(f"Invalid JSON response: {e}") from e
