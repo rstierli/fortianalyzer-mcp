@@ -1177,3 +1177,73 @@ class TestPcapSizeBeforeDecode:
         assert result == {"status": "error", "message": "PCAP too large: 52428801 bytes"}
         assert self.spy.inputs == [len(payload)]
         assert list(tmp_path.iterdir()) == []
+
+
+class TestSkipExistingReadsTheSessionByItsPosition:
+    """``skip_existing`` skips a session only when a capture of it is on disk (#204).
+
+    A capture is named ``<member>_<session>_<YYYYMMDD>_<HHMMSS>.pcap``, with
+    ``_<n>`` before ``.pcap`` when the name was taken. The session id is
+    read by its position from the end of the name. The pattern
+    ``*_<session>_*.pcap`` also matched a session id equal to the date, or
+    to the time of a numbered name, and that session was never downloaded.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _fast_and_confined(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        monkeypatch.setattr(log_tools, "_INITIAL_POLL_DELAY", 0)
+        monkeypatch.setattr(log_tools, "POLL_INTERVAL", 0)
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        monkeypatch.setattr(pcap_tools.asyncio, "sleep", no_sleep)
+        monkeypatch.setenv("FAZ_ALLOWED_OUTPUT_DIRS", str(tmp_path))
+
+    async def _run(self, monkeypatch: pytest.MonkeyPatch, tmp_path, session: int) -> tuple:
+        fake = _DownloadFaz([{"sessionid": session, "attack": "Test.Attack", "pcapurl": "u1"}])
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+        result = await pcap_tools.search_and_download_pcaps(
+            adom="root", time_range=_CUSTOM_RANGE, output_dir=str(tmp_path), max_downloads=5
+        )
+        return result, fake
+
+    @pytest.mark.parametrize(
+        ("on_disk", "session"),
+        [
+            ("capture_77_20260105_153045_1.pcap", 153045),
+            ("capture_77_20260105_153045.pcap", 20260105),
+            ("capture_77_20260105_153045_1.pcap", 1),
+        ],
+        ids=["time-of-a-numbered-name", "date", "number"],
+    )
+    async def test_a_session_equal_to_another_part_of_a_name_is_downloaded(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path, on_disk: str, session: int
+    ) -> None:
+        (tmp_path / on_disk).write_bytes(b"capture of session 77")
+
+        result, fake = await self._run(monkeypatch, tmp_path, session)
+
+        assert (result["downloaded"], result["skipped"], result["failed"]) == (1, 0, 0)
+        assert fake.fetched == ["u1"]
+
+    @pytest.mark.parametrize(
+        "on_disk",
+        [
+            "capture_77_20260105_153045.pcap",
+            "capture_77_20260105_153045_1.pcap",
+            "capture_77_20260105_153045_12.pcap",
+            "my_capture_77_20260105_153045.pcap",
+        ],
+        ids=["plain", "numbered", "numbered-12", "member-with-underscores"],
+    )
+    async def test_an_earlier_download_of_the_session_is_skipped(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path, on_disk: str
+    ) -> None:
+        """Control: an earlier capture of session 77, numbered or not."""
+        (tmp_path / on_disk).write_bytes(b"capture of session 77")
+
+        result, fake = await self._run(monkeypatch, tmp_path, 77)
+
+        assert (result["downloaded"], result["skipped"], result["failed"]) == (0, 1, 0)
+        assert fake.fetched == []

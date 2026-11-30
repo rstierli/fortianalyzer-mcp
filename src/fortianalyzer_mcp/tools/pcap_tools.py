@@ -11,6 +11,7 @@ import base64
 import io
 import logging
 import os
+import re
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +55,18 @@ def _get_client() -> FortiAnalyzerClient:
     if not client:
         raise RuntimeError("FortiAnalyzer client not initialized")
     return client
+
+
+def _has_capture_of(directory: Path, session_id: object) -> bool:
+    """Whether ``directory`` holds a capture of ``session_id``.
+
+    A capture is named ``<member>_<session>_<YYYYMMDD>_<HHMMSS>.pcap``, with
+    ``_<n>`` before ``.pcap`` when the name was taken. The session id is read
+    by its position from the end of the name, so a session id equal to the
+    date, the time or the number of a name does not match it.
+    """
+    tail = re.compile(rf"_{re.escape(str(session_id))}_[0-9]{{8}}_[0-9]{{6}}(?:_[0-9]+)?\.pcap\Z")
+    return any(tail.search(path.name) for path in directory.iterdir())
 
 
 def _unused_path(directory: Path, filename: str) -> Path:
@@ -964,12 +977,10 @@ async def search_and_download_pcaps(
             seen_sessions.add(session_id)
 
             # Check if already exists
-            if skip_existing:
-                existing = list(output_path.glob(f"*_{session_id}_*.pcap"))
-                if existing:
-                    logger.info(f"Skipping session {session_id} - already exists")
-                    skipped_count += 1
-                    continue
+            if skip_existing and _has_capture_of(output_path, session_id):
+                logger.info(f"Skipping session {session_id} - already exists")
+                skipped_count += 1
+                continue
 
             # Download PCAP
             try:
