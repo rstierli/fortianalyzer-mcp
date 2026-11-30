@@ -223,3 +223,100 @@ class TestMatchedTitle:
             "No layout is titled 'sd-wan'. Ran 'Secure SD-WAN Report' (layout-id 10), "
             "the first layout whose title contains it."
         ]
+
+
+class TestLayoutInput:
+    """What a layout value selects (#187 second review).
+
+    An empty value is contained in every title and a space in every title
+    that has one, so the lookup ran the first such layout. ``isdigit()`` is
+    true for digits ``int()`` reads differently or not at all. A layout row
+    whose title is null failed every lookup by title.
+    """
+
+    @pytest.mark.parametrize(
+        ("tool", "operation"),
+        [
+            (report_tools.run_report, "run_report"),
+            (report_tools.run_and_wait_report, "run_and_wait_report"),
+        ],
+        ids=["run_report", "run_and_wait_report"],
+    )
+    @pytest.mark.parametrize("layout", ["", " ", "\t\n"], ids=["empty", "space", "whitespace"])
+    async def test_a_blank_layout_is_refused_before_any_request(
+        self, tool: Any, operation: str, layout: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Counting(FakeClient):
+            reads = 0
+
+            async def get_report_layouts(
+                self, adom: str, fields: list[str] | None = None, filter: list[Any] | None = None
+            ) -> dict[str, Any]:
+                self.reads += 1
+                return await super().get_report_layouts(adom)
+
+        client = _use(monkeypatch, Counting(LAYOUTS))
+
+        result = await tool(layout=layout, adom="root")
+
+        assert result == {
+            "status": "error",
+            "error": "validation_error",
+            "message": (
+                "layout is blank: pass a layout-id or a title. "
+                "Use list_report_layouts() to see available reports."
+            ),
+            "operation": operation,
+            "retry_count": 0,
+            "adom": "root",
+        }
+        assert client.reads == 0
+        assert client.runs == []
+
+    @BOTH_TOOLS
+    @pytest.mark.parametrize("layout", ["٣", "²"], ids=["arabic-indic 3", "superscript 2"])
+    async def test_digits_that_are_not_ascii_are_a_title(
+        self, tool: Any, layout: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _use(monkeypatch, FakeClient(LAYOUTS))
+
+        result = await tool(layout=layout, adom="root")
+
+        assert result == {
+            "status": "error",
+            "message": (
+                f"Report layout '{layout}' not found. "
+                "Use list_report_layouts() to see available reports."
+            ),
+        }
+        assert client.runs == []
+
+    @BOTH_TOOLS
+    @pytest.mark.parametrize(
+        ("layout", "warnings"),
+        [
+            ("Bandwidth Report", None),
+            (
+                "bandwidth",
+                [
+                    "No layout is titled 'bandwidth'. Ran 'Bandwidth Report' (layout-id 12), "
+                    "the first layout whose title contains it."
+                ],
+            ),
+        ],
+        ids=["exact", "substring"],
+    )
+    async def test_a_layout_with_a_null_title_is_passed_over(
+        self, tool: Any, layout: str, warnings: list[str] | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layouts = [
+            {"layout-id": 11, "title": None, "is-template": 0},
+            {"layout-id": 12, "title": "Bandwidth Report", "is-template": 0},
+        ]
+        client = _use(monkeypatch, FakeClient(layouts))
+
+        result = await tool(layout=layout, adom="root")
+
+        assert result["status"] == "success"
+        assert client.runs == [12]
+        assert result.get("warnings") == warnings

@@ -185,6 +185,12 @@ def _run_period_args(has_schedule: bool, time_period: str) -> dict[str, Any]:
     }
 
 
+_BLANK_LAYOUT = (
+    "layout is blank: pass a layout-id or a title. "
+    "Use list_report_layouts() to see available reports."
+)
+
+
 async def _get_layout_id_by_title(
     client: Any, adom: str, title: str
 ) -> tuple[int | None, list[str]]:
@@ -214,17 +220,18 @@ async def _get_layout_id_by_title(
     # Filter out templates - only search actual layouts
     layouts = [layout for layout in layouts if layout.get("is-template") != 1]
 
-    # Search for matching title (case-insensitive)
+    # Search for matching title (case-insensitive). A null title is read as
+    # no title, so one such row does not fail every lookup.
     title_lower = title.lower()
     for layout in layouts:
-        layout_title = layout.get("title", "")
+        layout_title = layout.get("title") or ""
         if layout_title.lower() == title_lower:
             layout_id = layout.get("layout-id")
             return (layout_id if isinstance(layout_id, int) else None), []
 
     # Try partial match if exact match fails
     for layout in layouts:
-        layout_title = layout.get("title", "")
+        layout_title = layout.get("title") or ""
         if title_lower in layout_title.lower():
             layout_id = layout.get("layout-id")
             if not isinstance(layout_id, int):
@@ -454,12 +461,21 @@ async def run_report(
     """
     try:
         adom = validate_adom(adom or get_default_adom())
+        if not layout.strip():
+            # Every title contains an empty text and most contain a space, so
+            # the substring lookup would run the first such layout.
+            return error_response(
+                error="validation_error",
+                message=_BLANK_LAYOUT,
+                operation="run_report",
+                adom=adom,
+            )
         client = _get_client()
 
         # Step 1: Determine layout_id
         layout_id: int | None = None
         layout_warnings: list[str] = []
-        if layout.isdigit():
+        if layout.isascii() and layout.isdigit():
             layout_id = int(layout)
             logger.info(f"Using layout-id {layout_id}")
         else:
@@ -796,12 +812,19 @@ async def run_and_wait_report(
     layout_note: dict[str, Any] = {}
     try:
         adom = validate_adom(adom or get_default_adom())
+        if not layout.strip():
+            return error_response(
+                error="validation_error",
+                message=_BLANK_LAYOUT,
+                operation="run_and_wait_report",
+                adom=adom,
+            )
         client = _get_client()
 
         # Step 1: Determine layout_id
         layout_id: int | None = None
         layout_warnings: list[str] = []
-        if layout.isdigit():
+        if layout.isascii() and layout.isdigit():
             layout_id = int(layout)
             logger.info(f"Using layout-id {layout_id}")
         else:
