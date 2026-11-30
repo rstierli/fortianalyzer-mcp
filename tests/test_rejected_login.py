@@ -15,9 +15,10 @@ from typing import Any
 
 import pytest
 
+from fortianalyzer_mcp.api.client import FortiAnalyzerClient
 from fortianalyzer_mcp.tools import event_tools, system_tools
 from fortianalyzer_mcp.utils.errors import AuthenticationError, ConnectionError
-from tests.appliance_wire import AUTH, BAD_GATEWAY, Wire, new_client
+from tests.appliance_wire import AUTH, BAD_GATEWAY, HOST, Wire, new_client
 
 BOTH = pytest.mark.parametrize("auth", list(AUTH))
 #: What pyFMG's exception put into the error text.
@@ -211,7 +212,7 @@ async def test_a_status_text_never_repeats_the_password(
     result = await system_tools.get_system_status()
     assert result == {
         "status": "error",
-        "message": f"{prefix}bad passwd ***REDACTED*** for admin",
+        "message": f"{prefix}(message withheld)",
     }
     assert caplog.records
     assert not any("password-for-tests" in record.getMessage() for record in caplog.records)
@@ -227,19 +228,47 @@ async def test_a_token_check_text_never_repeats_the_token(
     result = await system_tools.get_system_status()
     assert result == {
         "status": "error",
-        "message": "FortiAnalyzer token verification failed: token ***REDACTED*** has no "
-        "permission",
+        "message": "FortiAnalyzer token verification failed: (message withheld)",
     }
     assert caplog.records
     assert not any("token-for-tests" in record.getMessage() for record in caplog.records)
 
 
-async def test_the_password_is_replaced_before_the_text_is_cut(wire: Wire) -> None:
-    """A password across the 200th character leaves none of it before the cut."""
+async def test_a_password_across_the_cut_withholds_the_text(wire: Wire) -> None:
+    """A password across the 200th character: nothing of the text is quoted."""
     wire.login = (-22, "Z" * 195 + "password-for-tests")
     with pytest.raises(AuthenticationError) as refused:
         await new_client("session").connect()
-    assert str(refused.value) == "FortiAnalyzer login failed: " + "Z" * 195 + "***RE..."
+    assert str(refused.value) == "FortiAnalyzer login failed: (message withheld)"
+
+
+@pytest.mark.parametrize(
+    ("password", "message"),
+    [
+        ("fail", "Login fail"),
+        ("pass\tword-for-tests", "bad passwd pass\tword-for-tests"),
+        ("pass\u00a0word-for-tests", "bad passwd pass\u00a0word-for-tests"),
+        ("pass\u00adword-for-tests", "bad passwd pass\u00adword-for-tests"),
+        ("password-for-tests", "bad passwd pass\x1bword-for-tests"),
+    ],
+    ids=["a word of the message", "tab", "no-break space", "soft hyphen", "escape in the reply"],
+)
+async def test_a_status_text_holding_a_credential_is_withheld_whole(
+    wire: Wire, password: str, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The credential is looked for before and after the filter that drops
+    characters that are not printable, and in its own filtered form. When
+    it occurs, a fixed sentence takes the place of the whole text."""
+    wire.login = (-22, message)
+    client = FortiAnalyzerClient(
+        host=HOST, connect_on_demand=True, username="admin", password=password
+    )
+    monkeypatch.setattr(system_tools, "get_faz_client", lambda: client)
+    result = await system_tools.get_system_status()
+    assert result == {
+        "status": "error",
+        "message": "FortiAnalyzer login failed: (message withheld)",
+    }
 
 
 async def test_a_login_answered_without_a_session_is_a_connection_error(wire: Wire) -> None:

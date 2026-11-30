@@ -24,7 +24,7 @@ from fortianalyzer_mcp.utils.errors import (
     FortiAnalyzerError,
     parse_faz_error,
 )
-from fortianalyzer_mcp.utils.validation import MASK_VALUE, sanitize_json_for_logging
+from fortianalyzer_mcp.utils.validation import sanitize_json_for_logging
 
 logger = logging.getLogger(__name__)
 
@@ -94,21 +94,32 @@ class _IoBusy(Exception):
 
 #: The longest status message quoted from the answer to a login.
 _STATUS_TEXT_MAX = 200
+#: What a login error says in place of a status message it does not quote.
+_STATUS_TEXT_WITHHELD = "(message withheld)"
+
+
+def _printable(value: Any) -> str:
+    """``value`` as text, without the characters that are not printable."""
+    return "".join(ch for ch in str(value) if ch.isprintable())
 
 
 def _status_text(message: Any, secrets: tuple[str | None, ...]) -> str:
     """A status message as a login error quotes it.
 
     The text is FortiAnalyzer's, or of whatever answered in its place, and it
-    goes into the tool error and the log: printable characters only, each
-    configured credential in ``secrets`` replaced, and no more than
-    ``_STATUS_TEXT_MAX`` characters. The credentials are replaced before the
-    cut, which could otherwise keep the start of one.
+    goes into the tool error and the log: printable characters only, and no
+    more than ``_STATUS_TEXT_MAX`` of them. When a configured credential in
+    ``secrets`` occurs in it, before or after that filter or in its own
+    filtered form, none of the text is quoted.
     """
-    text = "".join(ch for ch in str(message) if ch.isprintable())
+    raw = str(message)
+    text = _printable(raw)
     for secret in secrets:
-        if secret:
-            text = text.replace(secret, MASK_VALUE)
+        if not secret:
+            continue
+        shown = _printable(secret)
+        if secret in raw or secret in text or (shown and shown in text):
+            return _STATUS_TEXT_WITHHELD
     return text if len(text) <= _STATUS_TEXT_MAX else text[:_STATUS_TEXT_MAX] + "..."
 
 
