@@ -13,6 +13,7 @@ import logging
 import os
 import zipfile
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fortianalyzer_mcp.api.client import FortiAnalyzerClient
@@ -52,6 +53,22 @@ def _get_client() -> FortiAnalyzerClient:
     if not client:
         raise RuntimeError("FortiAnalyzer client not initialized")
     return client
+
+
+def _unused_path(directory: Path, filename: str) -> Path:
+    """``directory / filename``, numbered ``<stem>_1<suffix>``, ``_2`` ... when taken.
+
+    A capture name carries a timestamp to the second, so two captures saved
+    in one second can get the same name. save_report numbers its files the
+    same way.
+    """
+    candidate = directory / filename
+    stem, suffix = os.path.splitext(filename)
+    counter = 1
+    while candidate.exists():
+        candidate = directory / f"{stem}_{counter}{suffix}"
+        counter += 1
+    return candidate
 
 
 async def _parse_time_range(time_range: str) -> dict[str, str]:
@@ -599,7 +616,9 @@ async def get_pcap_by_session(
 
                     # Defense-in-depth: ensure the resolved path stays inside
                     # the validated output directory.
-                    out_file = assert_within_directory(output_path / out_filename, output_path)
+                    out_file = assert_within_directory(
+                        _unused_path(output_path, out_filename), output_path
+                    )
                     with open(out_file, "wb") as f:
                         f.write(content)
 
@@ -744,7 +763,9 @@ async def download_pcap_by_url(
 
                     # Defense-in-depth: ensure the resolved path stays inside
                     # the validated output directory.
-                    out_file = assert_within_directory(output_path / out_filename, output_path)
+                    out_file = assert_within_directory(
+                        _unused_path(output_path, out_filename), output_path
+                    )
                     with open(out_file, "wb") as f:
                         f.write(content)
 
@@ -975,7 +996,9 @@ async def search_and_download_pcaps(
 
                         # Defense-in-depth: ensure the resolved path stays
                         # inside the validated output directory.
-                        out_file = assert_within_directory(output_path / out_filename, output_path)
+                        out_file = assert_within_directory(
+                            _unused_path(output_path, out_filename), output_path
+                        )
                         with open(out_file, "wb") as f:
                             f.write(content)
 

@@ -7,6 +7,7 @@ Follows the same pattern as test_system_tools.py to avoid server initialization.
 import base64
 import io
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -917,3 +918,147 @@ class TestPcapBySessionRowSelection:
         assert result["status"] == "success"
         assert fake.fetched == ["pcap-ref-3"]
         assert result["attack_info"]["attack"] == "Third.Attack"
+
+
+def _capture_b64(content: bytes, member: str = "capture.pcap") -> str:
+    """A one-member ZIP holding ``content``, base64-encoded as get_pcapfile returns it."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(member, content)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+class _FrozenClock:
+    """Stands in for ``datetime`` in pcap_tools, so every capture is saved in one second."""
+
+    @staticmethod
+    def now() -> datetime:
+        return datetime(2026, 1, 2, 3, 4, 5)
+
+
+class TestCaptureNamesInOneSecond:
+    """A capture file name is the member name plus a timestamp to the second.
+
+    Two captures saved in the same second used to get one name: the second
+    replaced the first and both answers gave the same file_path (#204).
+    """
+
+    @pytest.fixture(autouse=True)
+    def _one_second(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        monkeypatch.setattr(log_tools, "_INITIAL_POLL_DELAY", 0)
+        monkeypatch.setattr(log_tools, "POLL_INTERVAL", 0)
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        monkeypatch.setattr(pcap_tools.asyncio, "sleep", no_sleep)
+        monkeypatch.setattr(pcap_tools, "datetime", _FrozenClock)
+        monkeypatch.setenv("FAZ_ALLOWED_OUTPUT_DIRS", str(tmp_path))
+
+    @pytest.mark.parametrize(
+        ("prefix", "first_name", "second_name"),
+        [
+            (None, "capture_20260102_030405.pcap", "capture_20260102_030405_1.pcap"),
+            (
+                "incident-42",
+                "capture_incident-42_20260102_030405.pcap",
+                "capture_incident-42_20260102_030405_1.pcap",
+            ),
+        ],
+        ids=["no-prefix", "prefix"],
+    )
+    async def test_download_pcap_by_url_keeps_both_captures(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path,
+        prefix: str | None,
+        first_name: str,
+        second_name: str,
+    ) -> None:
+        fake = _DownloadFaz(
+            [],
+            replies={
+                "pcap-ref-a": {"data": _capture_b64(b"first capture")},
+                "pcap-ref-b": {"data": _capture_b64(b"second capture")},
+            },
+        )
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        first = await pcap_tools.download_pcap_by_url(
+            pcapurl="pcap-ref-a", output_dir=str(tmp_path), filename_prefix=prefix
+        )
+        second = await pcap_tools.download_pcap_by_url(
+            pcapurl="pcap-ref-b", output_dir=str(tmp_path), filename_prefix=prefix
+        )
+
+        assert (first["status"], second["status"]) == ("success", "success")
+        assert Path(first["file_path"]).name == first_name
+        assert Path(second["file_path"]).name == second_name
+        assert Path(first["file_path"]).read_bytes() == b"first capture"
+        assert Path(second["file_path"]).read_bytes() == b"second capture"
+
+    async def test_get_pcap_by_session_keeps_one_session_id_from_two_devices(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        """Session ids are per device, so the same id on two devices is two captures."""
+        fake = _DownloadFaz(
+            [{"sessionid": 906654, "attack": "Test.Attack", "pcapurl": "pcap-ref-a"}],
+            replies={
+                "pcap-ref-a": {"data": _capture_b64(b"capture on the first device")},
+                "pcap-ref-b": {"data": _capture_b64(b"capture on the second device")},
+            },
+        )
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        first = await pcap_tools.get_pcap_by_session(
+            session_id=906654,
+            adom="root",
+            device="FGT60F0000000001",
+            time_range=_CUSTOM_RANGE,
+            output_dir=str(tmp_path),
+        )
+        fake.dataset = [{"sessionid": 906654, "attack": "Test.Attack", "pcapurl": "pcap-ref-b"}]
+        second = await pcap_tools.get_pcap_by_session(
+            session_id=906654,
+            adom="root",
+            device="FGT60F0000000002",
+            time_range=_CUSTOM_RANGE,
+            output_dir=str(tmp_path),
+        )
+
+        assert (first["status"], second["status"]) == ("success", "success")
+        assert Path(first["file_path"]).name == "capture_906654_20260102_030405.pcap"
+        assert Path(second["file_path"]).name == "capture_906654_20260102_030405_1.pcap"
+        assert Path(first["file_path"]).read_bytes() == b"capture on the first device"
+        assert Path(second["file_path"]).read_bytes() == b"capture on the second device"
+
+    async def test_search_and_download_pcaps_keeps_a_repeat_run_without_skip_existing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        """With skip_existing=False a second run downloads the session again.
+        It gets a file of its own, and the numbered name still matches the
+        ``*_<session>_*.pcap`` pattern skip_existing looks for."""
+        fake = _DownloadFaz([_pcap_row(1)], replies={"u1": {"data": _capture_b64(b"first run")}})
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        async def run() -> dict:
+            return await pcap_tools.search_and_download_pcaps(
+                adom="root",
+                time_range=_CUSTOM_RANGE,
+                output_dir=str(tmp_path),
+                max_downloads=5,
+                skip_existing=False,
+            )
+
+        first = await run()
+        fake.replies["u1"] = {"data": _capture_b64(b"second run")}
+        second = await run()
+
+        assert [Path(f).name for f in first["files"]] == ["capture_1001_20260102_030405.pcap"]
+        assert [Path(f).name for f in second["files"]] == ["capture_1001_20260102_030405_1.pcap"]
+        assert Path(first["files"][0]).read_bytes() == b"first run"
+        assert Path(second["files"][0]).read_bytes() == b"second run"
+        assert sorted(p.name for p in tmp_path.glob("*_1001_*.pcap")) == [
+            "capture_1001_20260102_030405.pcap",
+            "capture_1001_20260102_030405_1.pcap",
+        ]
