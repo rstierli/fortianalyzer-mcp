@@ -421,7 +421,9 @@ async def get_pcap_by_session(
             - devices, warnings: only when the session id matched rows from
               more than one device. Session ids are per device; ``devices``
               lists devid and devname of each, the one the result is from
-              first. Pass ``device`` to choose.
+              first. Pass ``device`` to choose. When the row the result is
+              from has no devid, its device is not known, and one other
+              device is enough for them.
 
     Example:
         >>> result = await get_pcap_by_session(
@@ -496,16 +498,16 @@ async def get_pcap_by_session(
             if devid and all(device["devid"] != devid for device in devices):
                 devices.append({"devid": devid, "devname": row.get("devname")})
         device_note: dict[str, Any] = {}
-        if len(devices) > 1:
-            source = (
-                "the first entry of 'devices'"
-                if log_entry.get("devid")
-                else "a row without a devid"
-            )
+        # Without a devid on the result's row its device is not known, so
+        # one device that matched is already worth naming.
+        known = bool(log_entry.get("devid"))
+        if len(devices) > (1 if known else 0):
+            source = "the first entry of 'devices'" if known else "a row without a devid"
+            count = f"{len(devices)} device" + ("s" if len(devices) > 1 else "")
             device_note = {
                 "devices": devices,
                 "warnings": [
-                    f"Session id {session_id} matched rows from {len(devices)} devices, "
+                    f"Session id {session_id} matched rows from {count}, "
                     f"and session ids are per device. This result is from {source}. "
                     "Pass device= to choose another."
                 ],

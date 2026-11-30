@@ -181,3 +181,20 @@ async def test_a_result_row_without_a_devid_is_not_called_the_first_device(run: 
         "device. This result is from a row without a devid. Pass device= to "
         "choose another."
     ]
+
+
+@pytest.mark.parametrize("devid", [_MISSING, None, ""], ids=["missing", "null", "empty"])
+async def test_a_result_row_without_a_devid_names_the_one_other_device(
+    run: Any, devid: Any
+) -> None:
+    """The capture's device is not known, so one other device with the id is
+    worth naming too."""
+    result = await run([_row_without_devid(devid, pcapurl="u-0"), _row(DEVICE_A)])
+
+    assert result["status"] == "success"
+    assert result["devices"] == [DEVICE_A]
+    assert result["warnings"] == [
+        f"Session id {SESSION} matched rows from 1 device, and session ids are per "
+        "device. This result is from a row without a devid. Pass device= to "
+        "choose another."
+    ]
