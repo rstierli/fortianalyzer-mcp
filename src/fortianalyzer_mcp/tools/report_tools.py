@@ -31,6 +31,10 @@ from fortianalyzer_mcp.utils.validation import (
 
 logger = logging.getLogger(__name__)
 
+# Size limits of save_report
+MAX_EXTRACT_SIZE = 100 * 1024 * 1024  # 100MB per file
+MAX_TOTAL_SIZE = 500 * 1024 * 1024  # 500MB total
+
 
 def _get_client() -> FortiAnalyzerClient:
     """Get the FortiAnalyzer client instance."""
@@ -1053,8 +1057,6 @@ async def save_report(
             return {"status": "error", "message": f"Failed to decode base64: {e}"}
 
         # Extract ZIP contents with size limit for security
-        MAX_EXTRACT_SIZE = 100 * 1024 * 1024  # 100MB per file
-        MAX_TOTAL_SIZE = 500 * 1024 * 1024  # 500MB total
         saved_files: list[str] = []
         total_extracted = 0
 

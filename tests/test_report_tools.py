@@ -497,3 +497,15 @@ class TestSaveReportDamagedArchive:
         assert result["file_count"] == 2
         assert (tmp_path / "summary.txt").read_bytes() == self.SUMMARY[1]
         assert (tmp_path / "report-body.pdf").read_bytes() == self.BODY[1]
+
+
+class TestSaveReportLimits:
+    """The size limits of ``save_report``.
+
+    They are module constants, so a test can lower them instead of writing
+    hundreds of MB.
+    """
+
+    def test_the_limits_are_100_mb_per_file_and_500_mb_in_all(self) -> None:
+        assert report_tools.MAX_EXTRACT_SIZE == 104857600
+        assert report_tools.MAX_TOTAL_SIZE == 524288000
