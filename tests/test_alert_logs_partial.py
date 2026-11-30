@@ -57,6 +57,17 @@ async def test_a_partial_reply_warns_and_keeps_its_rows(
     assert result["warnings"] == [PARTIAL]
 
 
+async def test_a_reply_at_99_percent_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeClient({"percentage": 99, "data": ROWS})
+    monkeypatch.setattr(event_tools, "get_faz_client", lambda: client)
+
+    result = await event_tools.get_alert_logs(alert_ids=["alert-001"], adom="root", fields=["*"])
+
+    assert result["warnings"] == [
+        "alertlogs answered at 99 percent; the rows returned may not be all of the alert's logs"
+    ]
+
+
 @pytest.mark.parametrize(
     "envelope",
     [{"percentage": 100, "data": ROWS}, {"data": ROWS}],
