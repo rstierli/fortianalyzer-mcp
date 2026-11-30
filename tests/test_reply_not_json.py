@@ -14,6 +14,7 @@ import json
 from typing import Any
 
 import pytest
+from pyFMG.fortimgr import FMGBaseException
 
 import fortianalyzer_mcp.server as server
 from fortianalyzer_mcp.api.client import FortiAnalyzerClient
@@ -304,4 +305,20 @@ async def test_a_json_rpc_error_object_is_fortianalyzer_answering(
         await client.get_system_status()
     assert str(refused.value) == "Invalid params (url: GET /sys/status)"
     assert refused.value.code == -32602
+    assert client.is_reachable
+
+
+async def test_a_request_pyfmg_cannot_build_is_not_a_reply(
+    client: FortiAnalyzerClient, wire: Wire
+) -> None:
+    """pyFMG raises the same TypeError, in the same place, when json.dumps
+    refuses a value of the request. Nothing was sent, so FortiAnalyzer said
+    nothing: pyFMG's error stands and the reachability is unchanged."""
+    sent = len(wire.calls)
+    with pytest.raises(FMGBaseException) as refused:
+        await client.get("/sys/status", option={"a set is not JSON"})
+    assert str(refused.value) == (
+        "Response parser error: <class 'TypeError'> Object of type set is not JSON serializable"
+    )
+    assert len(wire.calls) == sent
     assert client.is_reachable

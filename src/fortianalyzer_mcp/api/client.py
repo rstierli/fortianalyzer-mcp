@@ -8,6 +8,7 @@ import contextlib
 import json
 import logging
 import threading
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any, cast
@@ -760,9 +761,18 @@ class FortiAnalyzerClient:
         or ``{"result": null}``) as a plain FMGBaseException raised while
         handling it. A read timeout comes out as that plain FMGBaseException
         too, raised while handling the timeout, and is not one of these.
+        Neither is a TypeError from json.dumps on a value of the request,
+        raised before anything was sent: only an error raised inside pyFMG's
+        ``_handle_response``, which reads the reply, counts.
         """
-        return isinstance(exc, FMGResponseNotFormedCorrect) or (
+        if not isinstance(exc, FMGResponseNotFormedCorrect) and not (
             isinstance(exc, FMGBaseException) and isinstance(exc.__context__, TypeError)
+        ):
+            return False
+        cause = exc.__context__
+        return cause is not None and any(
+            frame.f_code.co_name == "_handle_response"
+            for frame, _ in traceback.walk_tb(cause.__traceback__)
         )
 
     def _unreadable_reply_error(self, fmg: FortiManager, operation: str) -> FortiAnalyzerError:
