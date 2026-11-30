@@ -22,6 +22,7 @@ import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -29,6 +30,7 @@ import pytest
 
 import fortianalyzer_mcp.tools.log_tools as log_tools
 import fortianalyzer_mcp.tools.traffic_tools as traffic_tools
+import fortianalyzer_mcp.utils.log_clock as log_clock
 
 _UTC = ZoneInfo("UTC")
 AHEAD = re.compile(r"^The window ends (\d+) s after this server's clock")
@@ -135,6 +137,38 @@ async def test_a_window_within_a_minute_of_the_clock_does_not_warn(
     result = await _query(monkeypatch, lead, mode)
 
     assert _ahead(result["warnings"]) == []
+
+
+FROZEN = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+
+
+class FrozenAheadFaz(AheadFaz):
+    """The newest log ends ``lead`` s after ``FROZEN``."""
+
+    async def get_logfiles_state(self, adom: str, **_kw: Any) -> dict[str, Any]:
+        return {"data": [{"etime": int(FROZEN.timestamp()) + self.lead}]}
+
+
+@pytest.mark.parametrize(("lead", "warned"), [(59, []), (60, []), (61, [61]), (90, [90])])
+async def test_the_warning_starts_above_60_seconds(
+    monkeypatch: pytest.MonkeyPatch, lead: int, warned: list[int]
+) -> None:
+    """A log time is a whole second and a live clock is not, so on a live clock
+    a 61 s lead reads as 60 s. The clock is frozen on a whole second."""
+
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+            return FROZEN.astimezone(tz) if tz is not None else FROZEN.replace(tzinfo=None)
+
+    monkeypatch.setattr(log_clock, "datetime", FrozenClock)
+    monkeypatch.setattr(log_tools, "get_faz_client", lambda: FrozenAheadFaz(lead))
+
+    result = await log_tools.query_logs(adom="root", time_range="1-hour")
+
+    assert result["status"] == "success", result
+    assert result["clock_skew_seconds"] == lead
+    assert _ahead(result["warnings"]) == warned
 
 
 @pytest.mark.parametrize("mode", MODES)
