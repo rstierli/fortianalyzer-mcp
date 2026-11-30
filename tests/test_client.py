@@ -949,7 +949,11 @@ class TestTokenAuthLivenessProbe:
         )
         client = _token_client()
 
-        with pytest.raises(AuthenticationError, match="No permission for the resource") as exc:
+        # The quoted text has the configured token replaced, and this
+        # client's token is "t".
+        with pytest.raises(
+            AuthenticationError, match=r"No permission for \*\*\*REDACTED\*\*\*he resource"
+        ) as exc:
             await client.connect()
 
         assert exc.value.code == -11

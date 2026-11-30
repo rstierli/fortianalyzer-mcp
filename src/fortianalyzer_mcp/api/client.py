@@ -24,7 +24,7 @@ from fortianalyzer_mcp.utils.errors import (
     FortiAnalyzerError,
     parse_faz_error,
 )
-from fortianalyzer_mcp.utils.validation import sanitize_json_for_logging
+from fortianalyzer_mcp.utils.validation import MASK_VALUE, sanitize_json_for_logging
 
 logger = logging.getLogger(__name__)
 
@@ -96,14 +96,19 @@ class _IoBusy(Exception):
 _STATUS_TEXT_MAX = 200
 
 
-def _status_text(message: Any) -> str:
+def _status_text(message: Any, secrets: tuple[str | None, ...]) -> str:
     """A status message as a login error quotes it.
 
     The text is FortiAnalyzer's, or of whatever answered in its place, and it
-    goes into the tool error and the log: printable characters only, and no
-    more than ``_STATUS_TEXT_MAX`` of them.
+    goes into the tool error and the log: printable characters only, each
+    configured credential in ``secrets`` replaced, and no more than
+    ``_STATUS_TEXT_MAX`` characters. The credentials are replaced before the
+    cut, which could otherwise keep the start of one.
     """
     text = "".join(ch for ch in str(message) if ch.isprintable())
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, MASK_VALUE)
     return text if len(text) <= _STATUS_TEXT_MAX else text[:_STATUS_TEXT_MAX] + "..."
 
 
@@ -361,7 +366,8 @@ class FortiAnalyzerClient:
                             # pyfmg returns (100, <Response>) for a non-JSON body.
                             raise ConnectionError(f"/sys/status answered without JSON-RPC: {probe}")
                         detail = _status_text(
-                            probe.get("status", {}).get("message", "unknown error")
+                            probe.get("status", {}).get("message", "unknown error"),
+                            (self.password, self.api_token),
                         )
                         raise AuthenticationError(
                             f"FortiAnalyzer token verification failed: {detail}",
@@ -383,8 +389,7 @@ class FortiAnalyzerClient:
                 logger.error(f"Connection failed: {e}")
                 raise ConnectionError(f"Failed to connect to FortiAnalyzer: {e}") from e
 
-    @staticmethod
-    def _login_failure(fmg: FortiManager) -> FortiAnalyzerError:
+    def _login_failure(self, fmg: FortiManager) -> FortiAnalyzerError:
         """The error for a login pyFMG reports as failed.
 
         pyFMG's own result says only that no session was opened. FortiAnalyzer's
@@ -405,7 +410,9 @@ class FortiAnalyzerClient:
         status = result.get("status") if isinstance(result, dict) else None
         if isinstance(status, dict) and isinstance(status.get("code"), int) and status["code"]:
             code = status["code"]
-            message = _status_text(status.get("message", "no message"))
+            message = _status_text(
+                status.get("message", "no message"), (self.password, self.api_token)
+            )
             if code in FortiAnalyzerClient._LOGIN_REJECTED_CODES:
                 return AuthenticationError(f"FortiAnalyzer login failed: {message}", code=code)
             # Any other code, such as -1 for an internal error, says nothing

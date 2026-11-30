@@ -10,6 +10,7 @@ FortiAnalyzer, once per tool call (item 16). The same rule as
 fortimanager-mcp#141, whose codes were measured on FortiManager 8.0.2.
 """
 
+import logging
 from typing import Any
 
 import pytest
@@ -184,6 +185,61 @@ async def test_a_rejection_quotes_a_bounded_status_text(wire: Wire, auth: str) -
     with pytest.raises(AuthenticationError) as refused:
         await new_client(auth).connect()
     assert str(refused.value) == expected
+
+
+@pytest.mark.parametrize(
+    ("code", "prefix"),
+    [
+        (-22, "FortiAnalyzer login failed: "),
+        (-1, "Failed to connect to FortiAnalyzer: FortiAnalyzer login failed with code -1: "),
+    ],
+    ids=["refusing code", "other code"],
+)
+async def test_a_status_text_never_repeats_the_password(
+    wire: Wire,
+    code: int,
+    prefix: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nobody has seen FortiAnalyzer repeat a credential in its answer to a
+    login. If it did, the tool error and the log quoted it."""
+    caplog.set_level(logging.DEBUG)
+    wire.login = (code, "bad passwd password-for-tests for admin")
+    client = new_client("session")
+    monkeypatch.setattr(system_tools, "get_faz_client", lambda: client)
+    result = await system_tools.get_system_status()
+    assert result == {
+        "status": "error",
+        "message": f"{prefix}bad passwd ***REDACTED*** for admin",
+    }
+    assert caplog.records
+    assert not any("password-for-tests" in record.getMessage() for record in caplog.records)
+
+
+async def test_a_token_check_text_never_repeats_the_token(
+    wire: Wire, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    wire.answers["/sys/status"] = (-11, "token token-for-tests has no permission", None)
+    client = new_client("token")
+    monkeypatch.setattr(system_tools, "get_faz_client", lambda: client)
+    result = await system_tools.get_system_status()
+    assert result == {
+        "status": "error",
+        "message": "FortiAnalyzer token verification failed: token ***REDACTED*** has no "
+        "permission",
+    }
+    assert caplog.records
+    assert not any("token-for-tests" in record.getMessage() for record in caplog.records)
+
+
+async def test_the_password_is_replaced_before_the_text_is_cut(wire: Wire) -> None:
+    """A password across the 200th character leaves none of it before the cut."""
+    wire.login = (-22, "Z" * 195 + "password-for-tests")
+    with pytest.raises(AuthenticationError) as refused:
+        await new_client("session").connect()
+    assert str(refused.value) == "FortiAnalyzer login failed: " + "Z" * 195 + "***RE..."
 
 
 async def test_a_login_answered_without_a_session_is_a_connection_error(wire: Wire) -> None:
