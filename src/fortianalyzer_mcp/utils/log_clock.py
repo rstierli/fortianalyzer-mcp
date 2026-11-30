@@ -127,13 +127,19 @@ async def _serials_of(client: Any, adom: str, name: str) -> list[str]:
 def _coerce_anchor_dt(value: Any, faz_tz: ZoneInfo | None) -> datetime | None:
     """Coerce one field value to a naive FAZ-local datetime, or None.
 
-    Accepts epoch seconds (int or digit string, converted through ``faz_tz``) and
-    naive ``"YYYY-MM-DD HH:MM:SS"`` strings (already FAZ-local). Anything else,
-    or a non-positive epoch, yields ``None``.
+    Accepts epoch seconds (int or ASCII digit string, converted through
+    ``faz_tz``) and naive ``"YYYY-MM-DD HH:MM:SS"`` strings (already
+    FAZ-local). Anything else, or a non-positive epoch, yields ``None``.
     """
     if isinstance(value, bool):
         return None
-    if isinstance(value, int) or (isinstance(value, str) and value.strip().isdigit()):
+    text = value.strip() if isinstance(value, str) else None
+    # isdigit() also passes digits int() cannot read, such as a superscript,
+    # and int() refuses more than 4300 digits. An epoch is ASCII digits, at
+    # most 12 of them before the year 10000 (#204).
+    if isinstance(value, int) or (
+        text is not None and text.isascii() and text.isdigit() and len(text) <= 12
+    ):
         epoch = int(value)
         if epoch <= 0:
             return None
@@ -250,12 +256,14 @@ async def detect_logview_anchor(
         ),
     )
     for source, call in probes:
+        # A reply the probe cannot read counts as the probe being unavailable,
+        # so a clock probe never fails the query (#204).
         try:
             resp = await call()
+            anchor = _extract_latest_anchor(resp, faz_tz)
         except Exception as exc:
             logger.debug(f"Clock probe {source} unavailable: {exc}")
             continue
-        anchor = _extract_latest_anchor(resp, faz_tz)
         if anchor is None:
             continue
         if not _is_plausible(anchor, faz_now):
