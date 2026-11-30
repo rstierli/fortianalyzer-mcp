@@ -154,6 +154,18 @@ async def test_the_newest_log_file_is_the_latest_instant(
     assert _ahead(result["warnings"]) == []
 
 
+async def test_a_local_time_the_zone_cannot_place_is_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0001-01-01 00:00:00 in Europe/Zurich lies before the first instant Python
+    can hold in UTC. It is skipped, and the other row still anchors the window."""
+    now = _utc(2026, 10, 20, 12, 0)
+
+    result = await _query(monkeypatch, now, [_epoch(now) - 300, "0001-01-01 00:00:00"])
+
+    assert result["clock_skew_seconds"] == -300
+
+
 # now (UTC), the lead a log stamped "2026-10-25 02:57:00" reads as
 STRING_CASES = {
     "first pass, now 02:57 CEST: on time": (_utc(2026, 10, 25, 0, 57), 0),

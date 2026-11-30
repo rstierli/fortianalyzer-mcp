@@ -152,9 +152,13 @@ def _coerce_anchor_dt(value: Any, faz_tz: ZoneInfo | None) -> datetime | None:
         return aware.replace(tzinfo=None)
     if isinstance(value, str):
         try:
-            return datetime.strptime(value.strip(), _TIMESTAMP_FMT)
-        except ValueError:
+            local = datetime.strptime(value.strip(), _TIMESTAMP_FMT)
+            # A time the zone cannot place, such as 0001-01-01 east of UTC,
+            # names no instant to compare with the others (#204).
+            _instant(local, faz_tz)
+        except (ValueError, OverflowError):
             return None
+        return local
     return None
 
 
