@@ -227,3 +227,81 @@ async def test_an_error_code_is_still_an_answer(client: FortiAnalyzerClient, wir
     with pytest.raises(ResourceNotFoundError):
         await client.get_system_status()
     assert client.is_reachable
+
+
+#: JSON bodies without the status pyFMG reads from ``result`` or its first
+#: item. pyFMG raised a TypeError on the first four and a KeyError or an
+#: IndexError on the rest, and its text was the tool error.
+NO_RESULT_STATUS = pytest.mark.parametrize(
+    "body",
+    [
+        b"[]",
+        b"null",
+        b'{"result": null}',
+        b'{"result": ["text"]}',
+        b"{}",
+        b'{"result": []}',
+        b'{"result": [{"url": "/sys/status"}]}',
+        b'{"error": "text"}',
+    ],
+    ids=[
+        "empty array",
+        "null",
+        "null result",
+        "list of strings",
+        "empty object",
+        "empty result",
+        "no status",
+        "string error",
+    ],
+)
+NO_RESULT_STATUS_MESSAGE = (
+    "The reply was not FortiAnalyzer's JSON-RPC answer (its body is JSON without a result "
+    "status) (url: GET /sys/status)"
+)
+
+
+@NO_RESULT_STATUS
+async def test_a_json_body_without_a_result_status_marks_unreachable(
+    client: FortiAnalyzerClient, wire: Wire, body: bytes
+) -> None:
+    logins = wire.logins()
+    wire.replies["/sys/status"] = (200, body)
+    with pytest.raises(APIError) as refused:
+        await client.get_system_status()
+    assert str(refused.value) == NO_RESULT_STATUS_MESSAGE
+    assert client.is_connected
+    assert not client.is_reachable
+    assert wire.logins() == logins
+
+    del wire.replies["/sys/status"]
+    await client.get_system_status()
+    assert client.is_reachable
+
+
+@NO_RESULT_STATUS
+async def test_a_tool_says_so_in_place_of_pyfmgs_text(
+    client: FortiAnalyzerClient, wire: Wire, body: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(system_tools, "get_faz_client", lambda: client)
+    wire.replies["/sys/status"] = (200, body)
+    result = await system_tools.get_system_status()
+    assert result == {"status": "error", "message": NO_RESULT_STATUS_MESSAGE}
+
+
+async def test_a_json_rpc_error_object_is_fortianalyzer_answering(
+    client: FortiAnalyzerClient, wire: Wire
+) -> None:
+    """As on the raw path (tests/test_raw_request_http_status.py): its code
+    and its message, and it counts as an answer. pyFMG raised a KeyError on
+    the missing result."""
+    client._unreachable = True
+    wire.replies["/sys/status"] = (
+        200,
+        b'{"id": 1, "error": {"code": -32602, "message": "Invalid params"}}',
+    )
+    with pytest.raises(APIError) as refused:
+        await client.get_system_status()
+    assert str(refused.value) == "Invalid params (url: GET /sys/status)"
+    assert refused.value.code == -32602
+    assert client.is_reachable

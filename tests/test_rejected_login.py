@@ -214,6 +214,50 @@ async def test_a_page_at_login_is_named_for_what_it_is_not(
     }
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[]",
+        b"null",
+        b'{"result": null}',
+        b"{}",
+        b'{"result": []}',
+        b'{"error": {"code": -32600, "message": "Invalid request"}}',
+    ],
+    ids=["empty array", "null", "null result", "empty object", "empty result", "error object"],
+)
+async def test_a_login_reply_without_a_result_status_is_named_for_what_it_is_not(
+    wire: Wire, body: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pyFMG's own text was the error, such as "Response parser error:
+    <class 'TypeError'> ..." or "Key error in response: ... 'result'"."""
+    wire.replies["sys/login/user"] = (200, body)
+    client = new_client("session")
+    monkeypatch.setattr(system_tools, "get_faz_client", lambda: client)
+    result = await system_tools.get_system_status()
+    assert result == {
+        "status": "error",
+        "message": "Failed to connect to FortiAnalyzer: the reply to the login was not "
+        "FortiAnalyzer's JSON-RPC answer (its body is JSON without a result status)",
+    }
+    assert not client.is_reachable
+
+
+@pytest.mark.parametrize("body", [b"[]", b'{"result": null}'], ids=["empty array", "null result"])
+async def test_a_token_check_reply_without_a_result_status_is_named_too(
+    wire: Wire, body: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wire.replies["/sys/status"] = (200, body)
+    client = new_client("token")
+    monkeypatch.setattr(system_tools, "get_faz_client", lambda: client)
+    result = await system_tools.get_system_status()
+    assert result == {
+        "status": "error",
+        "message": "Failed to connect to FortiAnalyzer: the reply to /sys/status was not "
+        "FortiAnalyzer's JSON-RPC answer (its body is JSON without a result status)",
+    }
+
+
 @BOTH
 async def test_a_refused_connection_is_not_an_authentication_error(wire: Wire, auth: str) -> None:
     wire.refuses = True

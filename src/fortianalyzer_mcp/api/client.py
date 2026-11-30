@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pyFMG.fortimgr import FortiManager
+from pyFMG.fortimgr import FMGBaseException, FMGResponseNotFormedCorrect, FortiManager
 from requests import Response
 
 from fortianalyzer_mcp.utils.config import Settings
@@ -320,7 +320,15 @@ class FortiAnalyzerClient:
                         "No authentication provided. Set API token or username/password."
                     )
 
-                code, _ = await self._run_io(self._fmg.login)
+                try:
+                    code, _ = await self._run_io(self._fmg.login)
+                except (FMGResponseNotFormedCorrect, FMGBaseException) as e:
+                    if not self._is_unreadable_reply(e):
+                        raise
+                    raise ConnectionError(
+                        "the reply to the login was not FortiAnalyzer's JSON-RPC answer "
+                        "(its body is JSON without a result status)"
+                    ) from e
 
                 if code != 0:
                     raise self._login_failure(self._fmg)
@@ -339,7 +347,15 @@ class FortiAnalyzerClient:
                     # get_system_timezone), so a token that cannot read it is
                     # not a working configuration either. Twin of
                     # fortimanager-mcp#31.
-                    probe_code, probe = await self._run_io(self._fmg.get, "/sys/status")
+                    try:
+                        probe_code, probe = await self._run_io(self._fmg.get, "/sys/status")
+                    except (FMGResponseNotFormedCorrect, FMGBaseException) as e:
+                        if not self._is_unreadable_reply(e):
+                            raise
+                        raise ConnectionError(
+                            "the reply to /sys/status was not FortiAnalyzer's JSON-RPC answer "
+                            "(its body is JSON without a result status)"
+                        ) from e
                     if probe_code != 0:
                         if not isinstance(probe, dict):
                             # pyfmg returns (100, <Response>) for a non-JSON body.
@@ -687,6 +703,41 @@ class FortiAnalyzerClient:
         """
         return isinstance(exc, OSError) or isinstance(exc.__context__, OSError)
 
+    @staticmethod
+    def _is_unreadable_reply(exc: Exception) -> bool:
+        """Whether pyFMG raised reading a JSON body without a result status.
+
+        pyFMG reads ``status`` and its ``code`` from ``result``, or from its
+        first item, in any JSON body. A KeyError or an IndexError there comes
+        out as FMGResponseNotFormedCorrect, a TypeError (on ``[]``, ``null``
+        or ``{"result": null}``) as a plain FMGBaseException raised while
+        handling it. A read timeout comes out as that plain FMGBaseException
+        too, raised while handling the timeout, and is not one of these.
+        """
+        return isinstance(exc, FMGResponseNotFormedCorrect) or (
+            isinstance(exc, FMGBaseException) and isinstance(exc.__context__, TypeError)
+        )
+
+    def _unreadable_reply_error(self, fmg: FortiManager, operation: str) -> FortiAnalyzerError:
+        """The error for a reply pyFMG could not read (``_is_unreadable_reply``).
+
+        As on the raw request path: a JSON-RPC error object is FortiAnalyzer's
+        answer, with its code. Any other such body is not its JSON-RPC answer
+        and marks it unreachable. pyFMG keeps the body it parsed.
+        """
+        reply = fmg.req_resp_object.response_json
+        error = reply.get("error") if isinstance(reply, dict) else None
+        if isinstance(error, dict):
+            code = error.get("code", -1)
+            msg = error.get("message", "Unknown error")
+            return parse_faz_error(code, msg, operation)
+        return parse_faz_error(
+            self._NOT_JSON_CODE,
+            "The reply was not FortiAnalyzer's JSON-RPC answer "
+            "(its body is JSON without a result status)",
+            operation,
+        )
+
     def _note_reachability(self, exc: Exception) -> None:
         """Record what a failed request says about reaching FortiAnalyzer."""
         if self._is_unreachable_error(exc) or getattr(exc, "code", None) == self._NOT_JSON_CODE:
@@ -1005,7 +1056,12 @@ class FortiAnalyzerClient:
             # Run the blocking pyfmg verb off the event loop; serialized via
             # the I/O lock (shared requests.Session is not thread-safe).
             async with self._io_section():
-                code, response = await self._run_io(method, url, **kwargs)
+                try:
+                    code, response = await self._run_io(method, url, **kwargs)
+                except (FMGResponseNotFormedCorrect, FMGBaseException) as e:
+                    if not self._is_unreadable_reply(e):
+                        raise
+                    raise self._unreadable_reply_error(fmg, f"{verb.upper()} {url}") from e
             return self._handle_response(code, response, f"{verb.upper()} {url}")
 
         return await self._execute_resilient(_factory, idempotent=verb.lower() == "get")
