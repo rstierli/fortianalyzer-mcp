@@ -48,6 +48,11 @@ _ANCHOR_TIME_KEYS = frozenset(
 _MAX_ANCHOR_FUTURE = timedelta(days=2)
 _MAX_ANCHOR_PAST = timedelta(days=400)
 
+# An anchor ahead of the clock is still accepted, but a window that ends more
+# than this past the clock is reported (#204). Clocks kept by NTP agree far
+# closer than a minute.
+_AHEAD_WARNING_SECONDS = 60
+
 
 @dataclass(frozen=True)
 class AnchorResult:
@@ -138,6 +143,28 @@ def _extract_latest_anchor(obj: Any, faz_tz: ZoneInfo | None) -> datetime | None
 def _is_plausible(anchor: datetime, faz_now: datetime) -> bool:
     """Reject anchors that are implausibly stale or in the future."""
     return (faz_now - _MAX_ANCHOR_PAST) <= anchor <= (faz_now + _MAX_ANCHOR_FUTURE)
+
+
+def window_ahead_warning(clock_skew_seconds: int | None, timezone: str) -> str | None:
+    """The advisory for a relative window that ends ahead of the clock, or None.
+
+    ``clock_skew_seconds`` is the anchor minus this server's clock read in the
+    FortiAnalyzer timezone; nothing here reads the appliance's own clock.
+    With the timezone unknown the anchor is naive UTC and the clock is local
+    time, so the difference is this server's UTC offset and says nothing.
+    """
+    if timezone == "unknown":
+        return None
+    if clock_skew_seconds is None or clock_skew_seconds <= _AHEAD_WARNING_SECONDS:
+        return None
+    return (
+        f"The window ends {clock_skew_seconds} s after this server's clock, read in the "
+        "FortiAnalyzer timezone. A relative window ends at the newest log time "
+        "FortiAnalyzer reports, and one is that far ahead, as from a device whose clock "
+        "is ahead. Logs written on time fall only in the part of the window before the "
+        "clock, and outside it when the lead is longer than the window. Pass time_range "
+        "as 'start|end' to set the window yourself."
+    )
 
 
 async def detect_logview_anchor(

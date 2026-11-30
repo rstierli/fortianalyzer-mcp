@@ -25,7 +25,7 @@ from fortianalyzer_mcp.query.groups import (
 from fortianalyzer_mcp.query.shape import fields_returned, project_rows, resolve_projection
 from fortianalyzer_mcp.server import get_faz_client, mcp
 from fortianalyzer_mcp.tool_annotations import DESTRUCTIVE, READ_ONLY
-from fortianalyzer_mcp.utils.log_clock import resolve_time_window
+from fortianalyzer_mcp.utils.log_clock import resolve_time_window, window_ahead_warning
 from fortianalyzer_mcp.utils.responses import (
     build_warnings,
     coerce_num,
@@ -929,6 +929,11 @@ async def query_logs(
         tz_name = window.timezone
         time_basis_source = window.time_basis_source
         clock_skew_seconds = window.clock_skew_seconds
+        # Every path below reports filter_warnings, so a window that ends
+        # ahead of the clock is said there, whatever the path (#204).
+        ahead = window_ahead_warning(clock_skew_seconds, tz_name)
+        if ahead is not None:
+            filter_warnings.append(ahead)
 
         # Build device filter
         device_filter = _build_device_filter(device)
@@ -1558,6 +1563,10 @@ async def fetch_more_logs(
             total_is_lower_bound=page_is_lower_bound,
         )
         warnings.extend(projection_warnings)
+        # The same window as page 0, so the same note (#204).
+        ahead = window_ahead_warning(clock_skew_seconds, timezone)
+        if ahead is not None:
+            warnings.append(ahead)
         if count == 0 and paging_total is not None and paging_total > offset:
             warnings.append(
                 "FortiAnalyzer reports more matching rows beyond this offset but returned "
