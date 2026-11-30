@@ -934,6 +934,8 @@ async def query_logs(
         ahead = window_ahead_warning(clock_skew_seconds, tz_name)
         if ahead is not None:
             filter_warnings.append(ahead)
+        if window.warning is not None:
+            filter_warnings.append(window.warning)
 
         # Build device filter
         device_filter = _build_device_filter(device)

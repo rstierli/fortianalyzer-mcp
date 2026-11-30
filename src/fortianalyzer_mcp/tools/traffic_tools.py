@@ -513,7 +513,8 @@ async def analyze_policy_traffic(
         `truncated_slices`, `log_limit_per_slice`, `recommendation`), the
         echoed `filter`, and `query_time_seconds` / `adom` / `time_range` /
         `timezone` audit metadata at the top level, and `warnings`, which
-        names a window that ends ahead of the clock. A policy whose query
+        names a window that ends ahead of the clock or one not anchored on
+        the logs of a device given by name. A policy whose query
         failed reports `error`/`message` instead of `breakdowns`.
 
     Example:
@@ -671,7 +672,7 @@ async def analyze_policy_traffic(
             "timezone": tz_name,
             "time_basis_source": resolved.time_basis_source,
             "clock_skew_seconds": resolved.clock_skew_seconds,
-            "warnings": [ahead] if ahead is not None else [],
+            "warnings": [w for w in (ahead, resolved.warning) if w is not None],
             "results": per_policy,
             "query_time_seconds": round(elapsed, 2),
         }
