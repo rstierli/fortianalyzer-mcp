@@ -10,6 +10,7 @@ FortiAnalyzer, once per tool call (item 16). The same rule as
 fortimanager-mcp#141, whose codes were measured on FortiManager 8.0.2.
 """
 
+import json
 import logging
 from typing import Any
 
@@ -231,6 +232,45 @@ async def test_a_token_check_text_never_repeats_the_token(
         "message": "FortiAnalyzer token verification failed: (message withheld)",
     }
     assert caplog.records
+    assert not any("token-for-tests" in record.getMessage() for record in caplog.records)
+
+
+def token_check_data(data: str) -> bytes:
+    """A refusal of /sys/status whose data member is text, not an object."""
+    reply = {
+        "id": 1,
+        "result": [{"status": {"code": -11, "message": "No permission"}, "data": data}],
+    }
+    return json.dumps(reply).encode()
+
+
+@pytest.mark.parametrize(
+    ("data", "quoted"),
+    [
+        ("Z" * 400, "Z" * 200 + "..."),
+        ("echo token-for-tests " + "Z" * 400, "(message withheld)"),
+        ("Z\x1b[31m", "Z[31m"),
+    ],
+    ids=["long", "holding the token", "control characters"],
+)
+async def test_a_token_check_reply_with_text_data_is_quoted_like_a_status(
+    wire: Wire,
+    data: str,
+    quoted: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """pyFMG hands back the data member, and the error quoted all of it."""
+    caplog.set_level(logging.DEBUG)
+    wire.replies["/sys/status"] = (200, token_check_data(data))
+    client = new_client("token")
+    monkeypatch.setattr(system_tools, "get_faz_client", lambda: client)
+    result = await system_tools.get_system_status()
+    assert result == {
+        "status": "error",
+        "message": "Failed to connect to FortiAnalyzer: /sys/status answered without JSON-RPC: "
+        + quoted,
+    }
     assert not any("token-for-tests" in record.getMessage() for record in caplog.records)
 
 

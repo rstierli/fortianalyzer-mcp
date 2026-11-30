@@ -374,8 +374,13 @@ class FortiAnalyzerClient:
                         ) from e
                     if probe_code != 0:
                         if not isinstance(probe, dict):
-                            # pyfmg returns (100, <Response>) for a non-JSON body.
-                            raise ConnectionError(f"/sys/status answered without JSON-RPC: {probe}")
+                            # pyfmg returns (100, <Response>) for a non-JSON body,
+                            # and the data member for one that is not an object:
+                            # quoted as a status message is.
+                            detail = _status_text(probe, (self.password, self.api_token))
+                            raise ConnectionError(
+                                f"/sys/status answered without JSON-RPC: {detail}"
+                            )
                         detail = _status_text(
                             probe.get("status", {}).get("message", "unknown error"),
                             (self.password, self.api_token),
