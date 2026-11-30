@@ -585,3 +585,53 @@ class TestSaveReportLimits:
                 "message": "File too large: Security Report.pdf (1001 bytes, max 1000)",
             }
             assert list(tmp_path.iterdir()) == []
+
+    @staticmethod
+    def _archive(members: list[tuple[str, bytes]]) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, content in members:
+                zf.writestr(name, content)
+        return buffer.getvalue()
+
+    async def test_a_file_over_the_limit_removes_the_files_written_before_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A member over the file limit after a good one used to leave the
+        good one on disk under an error that named no file, and every retry
+        added a copy: summary_1.txt, summary_2.txt (#204). The files this
+        call wrote are removed, and nothing else is."""
+        monkeypatch.setattr(report_tools, "MAX_EXTRACT_SIZE", 1000)
+        (tmp_path / "summary.txt").write_bytes(b"an earlier report")
+        (tmp_path / "unrelated.cfg").write_bytes(b"not a report")
+        archive = self._archive([("summary.txt", b"Report summary\n"), ("body.pdf", bytes(1001))])
+
+        for _ in range(3):
+            result = await self._save(monkeypatch, tmp_path, archive)
+
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["summary.txt", "unrelated.cfg"]
+            assert result == {
+                "status": "error",
+                "message": "File too large: body.pdf (1001 bytes, max 1000). No files were saved.",
+            }
+        assert (tmp_path / "summary.txt").read_bytes() == b"an earlier report"
+        assert (tmp_path / "unrelated.cfg").read_bytes() == b"not a report"
+
+    async def test_the_total_limit_removes_the_files_written_before_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """At the total limit the members written before it used to stay (#204)."""
+        monkeypatch.setattr(report_tools, "MAX_EXTRACT_SIZE", 1000)
+        monkeypatch.setattr(report_tools, "MAX_TOTAL_SIZE", 2500)
+        (tmp_path / "unrelated.cfg").write_bytes(b"not a report")
+        archive = self._archive(
+            [("part-1.csv", bytes(1000)), ("part-2.csv", bytes(1000)), ("part-3.csv", bytes(501))]
+        )
+
+        result = await self._save(monkeypatch, tmp_path, archive)
+
+        assert [p.name for p in tmp_path.iterdir()] == ["unrelated.cfg"]
+        assert result == {
+            "status": "error",
+            "message": "Total extraction size exceeds limit (2500 bytes). No files were saved.",
+        }

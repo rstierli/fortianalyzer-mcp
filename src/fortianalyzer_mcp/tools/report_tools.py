@@ -996,6 +996,13 @@ async def run_and_wait_report(
         return {"status": "error", "message": redact(str(e))}
 
 
+def _refuse_and_remove(saved_files: list[str], message: str) -> dict[str, Any]:
+    """Remove the files this save_report call wrote, and answer with ``message``."""
+    for saved in saved_files:
+        os.remove(saved)
+    return {"status": "error", "message": f"{message} No files were saved."}
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def save_report(
     tid: str,
@@ -1082,18 +1089,19 @@ async def save_report(
                     if filename.endswith("/"):
                         continue
 
-                    # Check file size before extraction (ZIP bomb protection)
+                    # Check file size before extraction (ZIP bomb protection).
+                    # A refusal removes the members this call already wrote.
                     info = zf.getinfo(filename)
                     if info.file_size > MAX_EXTRACT_SIZE:
-                        return {
-                            "status": "error",
-                            "message": f"File too large: {filename} ({info.file_size} bytes, max {MAX_EXTRACT_SIZE})",
-                        }
+                        return _refuse_and_remove(
+                            saved_files,
+                            f"File too large: {filename} ({info.file_size} bytes, max {MAX_EXTRACT_SIZE}).",
+                        )
                     if total_extracted + info.file_size > MAX_TOTAL_SIZE:
-                        return {
-                            "status": "error",
-                            "message": f"Total extraction size exceeds limit ({MAX_TOTAL_SIZE} bytes)",
-                        }
+                        return _refuse_and_remove(
+                            saved_files,
+                            f"Total extraction size exceeds limit ({MAX_TOTAL_SIZE} bytes).",
+                        )
 
                     # Read file content. The central-directory file_size above is
                     # untrusted metadata; cap the actual decompressed bytes too.
@@ -1113,16 +1121,16 @@ async def save_report(
                             "message": f"Corrupt report archive: could not extract {filename} ({e}). No files were saved.",
                         }
                     if len(content) > MAX_EXTRACT_SIZE:
-                        return {
-                            "status": "error",
-                            "message": f"File too large: {filename} (exceeds {MAX_EXTRACT_SIZE} bytes)",
-                        }
+                        return _refuse_and_remove(
+                            saved_files,
+                            f"File too large: {filename} (exceeds {MAX_EXTRACT_SIZE} bytes).",
+                        )
                     total_extracted += len(content)
                     if total_extracted > MAX_TOTAL_SIZE:
-                        return {
-                            "status": "error",
-                            "message": f"Total extraction size exceeds limit ({MAX_TOTAL_SIZE} bytes)",
-                        }
+                        return _refuse_and_remove(
+                            saved_files,
+                            f"Total extraction size exceeds limit ({MAX_TOTAL_SIZE} bytes).",
+                        )
 
                     # Determine output filename
                     # Use original filename or create based on report name
