@@ -934,12 +934,20 @@ class FortiAnalyzerClient:
                 f"{method.upper()} {url}",
             )
 
-        # Check for JSON-RPC error response first
-        if "error" in result:
-            error = result["error"]
+        # Check for JSON-RPC error response first. A JSON-RPC error is an
+        # object; a null one beside a result is an ordinary answer.
+        error = result.get("error")
+        if isinstance(error, dict):
             code = error.get("code", -1)
             msg = error.get("message", "Unknown error")
             raise parse_faz_error(code, msg, f"{method.upper()} {url}")
+        if error is not None:
+            raise parse_faz_error(
+                self._NOT_JSON_CODE,
+                "The reply was not FortiAnalyzer's JSON-RPC answer "
+                f"(HTTP {response.status_code}, its error is not an object)",
+                f"{method.upper()} {url}",
+            )
 
         # Handle response format - some APIs return empty responses (no result field)
         # e.g., get_running_reports when no reports are running returns: {'jsonrpc': '2.0', 'id': 2}

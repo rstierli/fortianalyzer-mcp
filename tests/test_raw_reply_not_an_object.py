@@ -64,3 +64,67 @@ async def test_an_object_without_result_is_still_the_empty_reply(
     """A control: the documented case, through the real pyFMG session."""
     wire.replies["/report/adom/root/run"] = (200, b'{"jsonrpc": "2.0", "id": 1}')
     assert await client._raw_request("get", "/report/adom/root/run") == {"data": []}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b'{"error": "text"}', b'{"error": 1}', b'{"error": "text", "result": {"data": []}}'],
+    ids=["string", "number", "string beside a result"],
+)
+async def test_an_error_that_is_not_an_object_is_an_error(
+    client: FortiAnalyzerClient, wire: Wire, body: bytes
+) -> None:
+    """It raised "'str' object has no attribute 'get'"."""
+    wire.replies[ALERTS] = (200, body)
+    with pytest.raises(APIError) as refused:
+        await client.get_alerts(adom="root", time_range=WINDOW)
+    assert str(refused.value) == (
+        "The reply was not FortiAnalyzer's JSON-RPC answer (HTTP 200, its error is not an "
+        f"object) (url: GET {ALERTS})"
+    )
+    assert not client.is_reachable
+
+
+async def test_a_null_error_beside_a_result_is_an_ordinary_answer(
+    client: FortiAnalyzerClient, wire: Wire
+) -> None:
+    """It raised "'NoneType' object has no attribute 'get'"."""
+    wire.replies[ALERTS] = (
+        200,
+        b'{"error": null, "result": {"data": [{"alertid": "1"}], '
+        b'"status": {"code": 0, "message": "OK"}}}',
+    )
+    assert await client.get_alerts(adom="root", time_range=WINDOW) == {
+        "data": [{"alertid": "1"}],
+        "status": {"code": 0, "message": "OK"},
+    }
+    assert client.is_reachable
+
+
+RESCAN_HISTORY = "/ioc/adom/root/rescan/history"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"result": null}',
+        b'{"result": ""}',
+        b'{"result": "text"}',
+        b'{"result": 0}',
+        b'{"result": false}',
+    ],
+    ids=["null", "empty string", "string", "zero", "false"],
+)
+async def test_a_scalar_result_is_still_the_empty_reply(
+    client: FortiAnalyzerClient, wire: Wire, body: bytes
+) -> None:
+    """A control, kept on purpose: a scalar ``result`` reads as the empty
+    reply, as before. get_ioc_rescan_history has handled a string result
+    since the first commit ("API may return empty string or status
+    message"), JSON-RPC allows a null result for a call that returns
+    nothing, and which FortiAnalyzer endpoints answer with a scalar was not
+    measured. Refusing it would turn such a call into an error and mark
+    FortiAnalyzer unreachable."""
+    wire.replies[RESCAN_HISTORY] = (200, body)
+    assert await client.get_ioc_rescan_history(adom="root") == {"data": []}
+    assert client.is_reachable
