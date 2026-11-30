@@ -1986,7 +1986,10 @@ async def _device_serial(
     other devices is refused as a validation error with both sides as
     candidates: neither reading is picked. When the device with that serial
     is one of those named so (an HA pair named after a member), the serial is
-    searched, with a warning: no other value could name that member.
+    searched, with a warning: no other value could name that member. The same
+    holds when no name of the device with that serial names it alone, as for
+    an HA member whose peer shares its name: the refusal would send the caller
+    to that name, and the name's ambiguous_device back to the serial.
 
     The errors carry the device under ``devname`` and the serials under
     ``candidates[].devid``, not only in ``message``. Masking types those keys,
@@ -2022,6 +2025,23 @@ async def _device_serial(
         holders = [d for d in devices or [] if isinstance(d, dict) and str(d.get("devid")) == upper]
         if holders:
             holder_names = sorted({str(d["devname"]) for d in holders if d.get("devname")})
+            # The refusal sends the caller to the device's name. A name its HA
+            # peer shares answers ambiguous_device, which sends them back here.
+            if not any(
+                {
+                    str(d["devid"])
+                    for d in devices or []
+                    if isinstance(d, dict) and d.get("devname") == name and d.get("devid")
+                }
+                == {upper}
+                for name in holder_names
+            ):
+                warnings.append(
+                    "The serial is also the name of another device, and the device with "
+                    "that serial has no name of its own that names only it: it was "
+                    "searched as that serial."
+                )
+                return upper
             return error_response(
                 error="validation_error",
                 message=(

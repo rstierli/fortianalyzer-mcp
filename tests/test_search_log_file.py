@@ -183,6 +183,43 @@ async def test_an_ha_pair_named_after_a_members_serial_searches_that_member() ->
     assert any("also the name" in w for w in result["warnings"]), result["warnings"]
 
 
+#: An HA pair named "cluster-a", and a device named after its first member's serial.
+CLUSTER_MEMBER, CLUSTER_PEER, NAMED_AFTER_MEMBER = (
+    "FGVMMLTM00000011",
+    "FGVMMLTM00000012",
+    "FGVMMLTM00000099",
+)
+CLUSTER_WITH_A_NAMESAKE = (
+    {"devid": CLUSTER_MEMBER, "devname": "cluster-a"},
+    {"devid": CLUSTER_PEER, "devname": "cluster-a"},
+    {"devid": NAMED_AFTER_MEMBER, "devname": CLUSTER_MEMBER},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "holder",
+    [
+        CLUSTER_WITH_A_NAMESAKE,
+        ({"devid": CLUSTER_MEMBER}, {"devid": NAMED_AFTER_MEMBER, "devname": CLUSTER_MEMBER}),
+    ],
+    ids=["holder-name-shared", "holder-has-no-name"],
+)
+async def test_a_serial_whose_device_no_name_reaches_is_searched(
+    holder: tuple[dict[str, str], ...],
+) -> None:
+    """The refusal's advice, the device's name, leads nowhere here: the name
+    answers ambiguous_device, which advises this serial again."""
+    client = _client()
+    _with_devs(client, *holder)
+
+    result = await _search(client, device=CLUSTER_MEMBER)
+
+    assert result["status"] == "success", result
+    assert client.search_logfiles.await_args.kwargs["devid"] == CLUSTER_MEMBER
+    assert any("no name of its own" in w for w in result["warnings"]), result["warnings"]
+
+
 #: The log statistics read refused, as a user without logview rights sees it.
 STATS_REFUSED = RuntimeError("No permission for the resource")
 
@@ -511,3 +548,24 @@ class TestMasking:
         assert HUB not in text and HUB.lower() not in text
         assert NAMED_AFTER_HUB not in text
         assert "'hub'" not in text
+
+    @pytest.mark.asyncio
+    async def test_a_member_serial_named_by_another_is_reached_from_its_token(
+        self, engine: FPEEngine
+    ) -> None:
+        """A caller holding only tokens: the member's devid token comes back
+        as the serial and is searched, and nothing leaves in clear."""
+        masker = OutputMasker(engine, mask_device_identity=True)
+        token = masker.mask_result({"devid": CLUSTER_MEMBER})["devid"]
+        device = ArgUnmasker(engine).unmask_args({"device": token})["device"]
+        client = _client()
+        _with_devs(client, *CLUSTER_WITH_A_NAMESAKE)
+
+        masked = masker.mask_result(await _search(client, device=device))
+
+        assert masked["status"] == "success", masked
+        assert client.search_logfiles.await_args.kwargs["devid"] == CLUSTER_MEMBER
+        assert masked["devid"] == token
+        text = str(masked)
+        for plain in (CLUSTER_MEMBER, CLUSTER_PEER, NAMED_AFTER_MEMBER, "cluster-a"):
+            assert plain not in text and plain.lower() not in text
