@@ -24,6 +24,7 @@ from fortianalyzer_mcp.utils.time_range import parse_time_range
 from fortianalyzer_mcp.utils.validation import (
     ValidationError,
     assert_within_directory,
+    base64_decoded_size,
     get_default_adom,
     validate_adom,
     validate_output_path,
@@ -1049,6 +1050,15 @@ async def save_report(
         if not data_b64:
             return {"status": "error", "message": "No report data received"}
 
+        # No call writes more than MAX_TOTAL_SIZE, so larger data is refused
+        # before it is decoded.
+        data_size = base64_decoded_size(data_b64)
+        if data_size > MAX_TOTAL_SIZE:
+            return {
+                "status": "error",
+                "message": f"Report data too large: {data_size} bytes, max {MAX_TOTAL_SIZE}",
+            }
+
         # Decode base64 data
         logger.info("Decoding base64 data")
         try:
@@ -1146,6 +1156,12 @@ async def save_report(
             # Not a ZIP file - save raw data directly
             logger.info("Data is not a ZIP file, saving directly")
             ext = output_format.lower()
+            # One file, held to the limit of a file in an archive.
+            if len(zip_data) > MAX_EXTRACT_SIZE:
+                return {
+                    "status": "error",
+                    "message": f"File too large: {report_name}.{ext} ({len(zip_data)} bytes, max {MAX_EXTRACT_SIZE})",
+                }
             output_file = output_path / f"{report_name}.{ext}"
 
             counter = 1

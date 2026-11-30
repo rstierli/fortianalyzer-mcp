@@ -1062,3 +1062,118 @@ class TestCaptureNamesInOneSecond:
             "capture_1001_20260102_030405.pcap",
             "capture_1001_20260102_030405_1.pcap",
         ]
+
+
+class _DecodeSpy:
+    """Wraps ``base64.b64decode`` and records the length of every text it is given."""
+
+    def __init__(self) -> None:
+        self._real = base64.b64decode
+        self.inputs: list[int] = []
+
+    def __call__(self, data: str) -> bytes:
+        self.inputs.append(len(data))
+        return self._real(data)
+
+
+class TestPcapSizeBeforeDecode:
+    """A payload larger than the PCAP limit is refused before it is decoded.
+
+    The limit used to be checked only on the ZIP member, after the whole
+    base64 text was decoded: a 51 MiB payload that is not a ZIP was decoded
+    in full and then refused as invalid ZIP data (#204). The payloads here
+    are zero bytes, which are not a ZIP.
+    """
+
+    OVER = 52428801  # MAX_PCAP_SIZE (50 MiB) plus one byte
+    AT = 52428800
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        monkeypatch.setattr(log_tools, "_INITIAL_POLL_DELAY", 0)
+        monkeypatch.setattr(log_tools, "POLL_INTERVAL", 0)
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        monkeypatch.setattr(pcap_tools.asyncio, "sleep", no_sleep)
+        monkeypatch.setenv("FAZ_ALLOWED_OUTPUT_DIRS", str(tmp_path))
+        self.spy = _DecodeSpy()
+        monkeypatch.setattr(pcap_tools.base64, "b64decode", self.spy)
+
+    @staticmethod
+    def _fake(size: int) -> _DownloadFaz:
+        payload = base64.b64encode(bytes(size)).decode()
+        return _DownloadFaz([_pcap_row(1)], replies={"u1": {"data": payload}})
+
+    async def test_download_pcap_by_url(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        fake = self._fake(self.OVER)
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.download_pcap_by_url(pcapurl="u1", output_dir=str(tmp_path))
+
+        assert result == {"status": "error", "message": "PCAP too large: exceeds 52428800 bytes"}
+        assert self.spy.inputs == []
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_get_pcap_by_session(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        fake = self._fake(self.OVER)
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.get_pcap_by_session(
+            session_id=1001, adom="root", time_range=_CUSTOM_RANGE, output_dir=str(tmp_path)
+        )
+
+        assert result == {
+            "status": "error",
+            "session_id": 1001,
+            "message": "PCAP file too large: exceeds 52428800 bytes",
+        }
+        assert self.spy.inputs == []
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_search_and_download_pcaps(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        fake = self._fake(self.OVER)
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.search_and_download_pcaps(
+            adom="root", time_range=_CUSTOM_RANGE, output_dir=str(tmp_path), max_downloads=5
+        )
+
+        assert (result["downloaded"], result["failed"]) == (0, 1)
+        assert result["errors"] == ["Session 1001: File too large"]
+        assert self.spy.inputs == []
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_a_payload_of_exactly_the_limit_is_decoded(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        """Control: the bound is exact. 50 MiB is decoded as before, and being
+        no ZIP it gets the answer it got before."""
+        fake = self._fake(self.AT)
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.download_pcap_by_url(pcapurl="u1", output_dir=str(tmp_path))
+
+        assert result == {"status": "error", "message": "Invalid ZIP data received"}
+        assert self.spy.inputs == [69905068]
+
+    async def test_a_small_archive_that_inflates_past_the_limit_is_still_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        """Control: the member check after the decode stays. A deflated
+        member over the limit is small on the wire."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("capture.pcap", bytes(self.OVER))
+        payload = base64.b64encode(buf.getvalue()).decode()
+        fake = _DownloadFaz([], replies={"u1": {"data": payload}})
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.download_pcap_by_url(pcapurl="u1", output_dir=str(tmp_path))
+
+        assert result == {"status": "error", "message": "PCAP too large: 52428801 bytes"}
+        assert self.spy.inputs == [len(payload)]
+        assert list(tmp_path.iterdir()) == []

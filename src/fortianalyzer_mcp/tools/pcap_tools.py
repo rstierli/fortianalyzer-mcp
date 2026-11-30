@@ -25,6 +25,7 @@ from fortianalyzer_mcp.utils.time_range import parse_time_range
 from fortianalyzer_mcp.utils.validation import (
     ValidationError,
     assert_within_directory,
+    base64_decoded_size,
     build_device_filter,
     get_default_adom,
     plain_filter_token,
@@ -565,6 +566,14 @@ async def get_pcap_by_session(
                 "message": "No PCAP data in response",
             }
 
+        # The archive is held to the PCAP limit before it is decoded.
+        if base64_decoded_size(data_b64) > MAX_PCAP_SIZE:
+            return {
+                "status": "error",
+                "session_id": session_id,
+                "message": f"PCAP file too large: exceeds {MAX_PCAP_SIZE} bytes",
+            }
+
         # Decode and extract PCAP
         try:
             zip_data = base64.b64decode(data_b64)
@@ -715,6 +724,10 @@ async def download_pcap_by_url(
         data_b64 = pcap_result.get("data")
         if not data_b64:
             return {"status": "error", "message": "No PCAP data in response"}
+
+        # The archive is held to the PCAP limit before it is decoded.
+        if base64_decoded_size(data_b64) > MAX_PCAP_SIZE:
+            return {"status": "error", "message": f"PCAP too large: exceeds {MAX_PCAP_SIZE} bytes"}
 
         # Decode
         try:
@@ -965,6 +978,12 @@ async def search_and_download_pcaps(
 
                 if not isinstance(pcap_result, dict) or not pcap_result.get("data"):
                     errors.append(f"Session {session_id}: No data in response")
+                    failed_count += 1
+                    continue
+
+                # The archive is held to the PCAP limit before it is decoded.
+                if base64_decoded_size(pcap_result["data"]) > MAX_PCAP_SIZE:
+                    errors.append(f"Session {session_id}: File too large")
                     failed_count += 1
                     continue
 

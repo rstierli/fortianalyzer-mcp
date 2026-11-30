@@ -509,3 +509,79 @@ class TestSaveReportLimits:
     def test_the_limits_are_100_mb_per_file_and_500_mb_in_all(self) -> None:
         assert report_tools.MAX_EXTRACT_SIZE == 104857600
         assert report_tools.MAX_TOTAL_SIZE == 524288000
+
+    @pytest.fixture
+    def decoded(self, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+        """The length of every text handed to ``base64.b64decode``."""
+        real = base64.b64decode
+        inputs: list[int] = []
+
+        def spy(data: str) -> bytes:
+            inputs.append(len(data))
+            return real(data)
+
+        monkeypatch.setattr(report_tools.base64, "b64decode", spy)
+        return inputs
+
+    async def _save(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, payload: bytes
+    ) -> dict[str, Any]:
+        class FakeClient:
+            async def report_get_data(self, **kwargs: object) -> dict[str, object]:
+                return {"name": "Security Report", "data": base64.b64encode(payload).decode()}
+
+        monkeypatch.setenv("FAZ_ALLOWED_OUTPUT_DIRS", str(tmp_path))
+        monkeypatch.setattr(report_tools, "_get_client", lambda: FakeClient())
+        return await report_tools.save_report(
+            tid="report-uuid-001", output_dir=str(tmp_path), adom="root"
+        )
+
+    async def test_data_over_the_total_limit_is_refused_before_it_is_decoded(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, decoded: list[int]
+    ) -> None:
+        """No call writes more than the total limit, so a larger payload is
+        not decoded. It used to be decoded whole first (#204)."""
+        monkeypatch.setattr(report_tools, "MAX_TOTAL_SIZE", 1000)
+
+        result = await self._save(monkeypatch, tmp_path, bytes(1001))
+
+        assert result == {
+            "status": "error",
+            "message": "Report data too large: 1001 bytes, max 1000",
+        }
+        assert decoded == []
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_data_of_exactly_the_total_limit_is_decoded(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, decoded: list[int]
+    ) -> None:
+        """Control: the bound is exact. 1000 bytes encode to 1336 characters
+        with two of padding."""
+        monkeypatch.setattr(report_tools, "MAX_TOTAL_SIZE", 1000)
+
+        result = await self._save(monkeypatch, tmp_path, bytes(1000))
+
+        assert result["status"] == "success"
+        assert decoded == [1336]
+        assert (tmp_path / "Security Report.pdf").read_bytes() == bytes(1000)
+
+    @pytest.mark.parametrize(("size", "saved"), [(1000, True), (1001, False)])
+    async def test_data_that_is_not_a_zip_is_held_to_the_file_limit(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, size: int, saved: bool
+    ) -> None:
+        """Data that is not a ZIP is saved as one file, and is held to the
+        limit every file of an archive is held to. One byte over it used to
+        be written whole (#204)."""
+        monkeypatch.setattr(report_tools, "MAX_EXTRACT_SIZE", 1000)
+
+        result = await self._save(monkeypatch, tmp_path, bytes(size))
+
+        if saved:
+            assert result["status"] == "success"
+            assert (tmp_path / "Security Report.pdf").read_bytes() == bytes(size)
+        else:
+            assert result == {
+                "status": "error",
+                "message": "File too large: Security Report.pdf (1001 bytes, max 1000)",
+            }
+            assert list(tmp_path.iterdir()) == []

@@ -1100,3 +1100,14 @@ def assert_within_directory(dest: Path, output_dir: Path) -> Path:
             f"Refusing to write '{resolved_dest}': path escapes output directory '{resolved_dir}'."
         ) from exc
     return resolved_dest
+
+
+def base64_decoded_size(text: str) -> int:
+    """The number of bytes ``base64.b64decode(text)`` returns, read from the length alone.
+
+    Four characters carry three bytes, less one for each ``=`` of padding.
+    Exact for base64 text without line breaks. A line break is counted as a
+    character, so text with breaks is counted larger than it decodes, never
+    smaller.
+    """
+    return len(text) * 3 // 4 - text[-2:].count("=")
