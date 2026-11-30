@@ -786,7 +786,9 @@ class FortiAnalyzerClient:
         error = reply.get("error") if isinstance(reply, dict) else None
         if isinstance(error, dict):
             code = error.get("code", -1)
-            msg = error.get("message", "Unknown error")
+            # Printable characters only: JSON can carry a lone surrogate,
+            # and a tool result holding one cannot be encoded to be sent.
+            msg = _printable(error.get("message", "Unknown error"))
             return parse_faz_error(code, msg, operation)
         return parse_faz_error(
             self._NOT_JSON_CODE,

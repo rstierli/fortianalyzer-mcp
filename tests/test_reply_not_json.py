@@ -322,3 +322,18 @@ async def test_a_request_pyfmg_cannot_build_is_not_a_reply(
     )
     assert len(wire.calls) == sent
     assert client.is_reachable
+
+
+async def test_an_error_object_message_is_quoted_in_printable_characters(
+    client: FortiAnalyzerClient, wire: Wire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """JSON can carry a lone surrogate, which is not printable. Quoted as it
+    was, the tool result could not be encoded as UTF-8 to be sent."""
+    monkeypatch.setattr(system_tools, "get_faz_client", lambda: client)
+    wire.replies["/sys/status"] = (
+        200,
+        b'{"id": 1, "error": {"code": -32602, "message": "bad \\ud800 param"}}',
+    )
+    result = await system_tools.get_system_status()
+    assert result == {"status": "error", "message": "bad  param (url: GET /sys/status)"}
+    json.dumps(result, ensure_ascii=False).encode("utf-8")
