@@ -25,6 +25,7 @@ from fortianalyzer_mcp.utils.validation import (
     ValidationError,
     assert_within_directory,
     get_default_adom,
+    strip_device,
     validate_adom,
     validate_output_path,
 )
@@ -444,6 +445,7 @@ async def run_report(
     try:
         adom = validate_adom(adom or get_default_adom())
         client = _get_client()
+        device = strip_device(device)
 
         # Step 1: Determine layout_id
         layout_id: int | None = None
@@ -775,6 +777,7 @@ async def run_and_wait_report(
     try:
         adom = validate_adom(adom or get_default_adom())
         client = _get_client()
+        device = strip_device(device)
 
         # Step 1: Determine layout_id
         layout_id: int | None = None

@@ -43,6 +43,7 @@ from fortianalyzer_mcp.utils.validation import (
     ValidationError,
     build_device_filter,
     get_default_adom,
+    strip_device,
     validate_adom,
     validate_log_type,
     validate_pcapurl,
@@ -1901,6 +1902,7 @@ async def get_logfiles_state(
     """
     try:
         adom = validate_adom(adom or get_default_adom())
+        device = strip_device(device)
         client = _get_client()
 
         time_range_dict = None

@@ -17,6 +17,7 @@ import fortianalyzer_mcp.tools.fortiview_tools as fortiview_tools
 import fortianalyzer_mcp.tools.ioc_tools as ioc_tools
 import fortianalyzer_mcp.tools.log_tools as log_tools
 import fortianalyzer_mcp.tools.pcap_tools as pcap_tools
+import fortianalyzer_mcp.tools.report_tools as report_tools
 import fortianalyzer_mcp.tools.traffic_tools as traffic_tools
 from fortianalyzer_mcp.utils.errors import ValidationError
 from fortianalyzer_mcp.utils.validation import build_device_filter
@@ -155,3 +156,38 @@ async def test_every_other_tool_answers_a_blank_device_with_an_error(
 
     assert isinstance(result, dict) and result["status"] == "error", result
     assert "blank" in str(result)
+
+
+#: Tools that send ``device`` as it is: no device filter is built.
+AS_SENT = {
+    "get_logfiles_state": lambda device: log_tools.get_logfiles_state(device=device),
+    "run_report": lambda device: report_tools.run_report(layout="1", device=device),
+    "run_and_wait_report": lambda device: report_tools.run_and_wait_report(
+        layout="1", device=device
+    ),
+}
+
+
+@pytest.mark.parametrize("tool", sorted(AS_SENT))
+async def test_a_tool_that_sends_the_device_as_it_is_refuses_a_blank_one(
+    faz: RecordingFaz, tool: str
+) -> None:
+    """These sent a blank device on (devid or the report's device) and
+    answered as if it named one; nothing reaches the appliance now."""
+    result = await AS_SENT[tool]("   ")
+
+    assert result["status"] == "error", result
+    assert "device is blank" in result["message"]
+    assert faz.calls == []
+
+
+@pytest.mark.parametrize(
+    ("typed", "sent"), [(" FGT-HQ-01\n", "FGT-HQ-01"), (None, None)], ids=["padded", "none"]
+)
+async def test_get_logfiles_state_sends_the_device_without_its_whitespace(
+    faz: RecordingFaz, typed: str | None, sent: str | None
+) -> None:
+    result = await log_tools.get_logfiles_state(device=typed)
+
+    assert result["status"] == "success", result
+    assert [kwargs["devid"] for name, kwargs in faz.calls if name == "get_logfiles_state"] == [sent]
