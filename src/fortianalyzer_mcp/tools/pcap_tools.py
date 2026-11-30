@@ -487,20 +487,27 @@ async def get_pcap_by_session(
         # Session ids are per device, so rows from another device are another
         # session with the same id (#187). Name each device, the one this
         # result is from first. The identity goes under devid/devname, which
-        # masking types; the warning names none.
-        devices: dict[Any, dict[str, Any]] = {}
+        # masking types; the warning names none. A row without a devid names
+        # no device. A devid is compared, not hashed: the appliance's value
+        # is not typed.
+        devices: list[dict[str, Any]] = []
         for row in [log_entry, *rows]:
-            devices.setdefault(
-                row.get("devid"), {"devid": row.get("devid"), "devname": row.get("devname")}
-            )
+            devid = row.get("devid")
+            if devid and all(device["devid"] != devid for device in devices):
+                devices.append({"devid": devid, "devname": row.get("devname")})
         device_note: dict[str, Any] = {}
         if len(devices) > 1:
+            source = (
+                "the first entry of 'devices'"
+                if log_entry.get("devid")
+                else "a row without a devid"
+            )
             device_note = {
-                "devices": list(devices.values()),
+                "devices": devices,
                 "warnings": [
                     f"Session id {session_id} matched rows from {len(devices)} devices, "
-                    "and session ids are per device. This result is from the first entry "
-                    "of 'devices'. Pass device= to choose another."
+                    f"and session ids are per device. This result is from {source}. "
+                    "Pass device= to choose another."
                 ],
             }
 

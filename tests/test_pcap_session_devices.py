@@ -139,3 +139,45 @@ async def test_the_devices_mask_as_device_identity(
     text = repr(masked)
     for value in (*DEVICE_A.values(), *DEVICE_B.values()):
         assert (value in text) is not flag
+
+
+_MISSING = object()
+
+
+def _row_without_devid(devid: Any, pcapurl: str | None = None) -> dict[str, Any]:
+    """A row with no devname and a devid that is absent, null or empty."""
+    row = _row({}, pcapurl=pcapurl)
+    if devid is not _MISSING:
+        row["devid"] = devid
+    return row
+
+
+@pytest.mark.parametrize("devid", [_MISSING, None, ""], ids=["missing", "null", "empty"])
+async def test_a_row_without_a_devid_is_not_a_device(run: Any, devid: Any) -> None:
+    result = await run([_row(DEVICE_A, pcapurl="u-a"), _row_without_devid(devid)])
+
+    assert result["status"] == "success"
+    assert "devices" not in result
+    assert "warnings" not in result
+
+
+async def test_a_devid_that_is_not_hashable_does_not_fail(run: Any) -> None:
+    listed = {"devid": ["FGVM01TM00000002"], "devname": "fw-b"}
+
+    result = await run([_row(DEVICE_A, pcapurl="u-a"), _row(listed), _row(listed)])
+
+    assert result["status"] == "success"
+    assert result["devices"] == [DEVICE_A, listed]
+    assert result["warnings"] == [WARNING]
+
+
+async def test_a_result_row_without_a_devid_is_not_called_the_first_device(run: Any) -> None:
+    result = await run([_row_without_devid(None, pcapurl="u-0"), _row(DEVICE_A), _row(DEVICE_B)])
+
+    assert result["status"] == "success"
+    assert result["devices"] == [DEVICE_A, DEVICE_B]
+    assert result["warnings"] == [
+        f"Session id {SESSION} matched rows from 2 devices, and session ids are per "
+        "device. This result is from a row without a devid. Pass device= to "
+        "choose another."
+    ]
