@@ -254,15 +254,49 @@ def recording_resolved_values() -> Iterator[dict[str, str]]:
         _RESOLVED_FOR_CALL.reset(token)
 
 
+#: What one filter clause resolved, ``{text sent: what it resolved to}``, each
+#: as it stands. A ``like`` pattern holds the caller's text and the resolved
+#: values side by side, and is spelled from these pieces
+#: (:func:`_like_spelling_of_pieces`).
+_RESOLVED_IN_CLAUSE: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "faz_masking_resolved_in_clause", default=None
+)
+
+
 def _note_resolved(sent: str, resolved: str) -> None:
     """Remember that ``sent`` was resolved to ``resolved`` for this call.
 
     Both without their outer whitespace: a tool strips an argument before it
     quotes it, and the output side looks for the value as it is recorded.
+    Inside a filter clause, also for that clause, as they stand.
     """
     record = _RESOLVED_FOR_CALL.get()
     if record is not None and resolved != sent:
         record.setdefault(resolved.strip(), sent.strip())
+    pieces = _RESOLVED_IN_CLAUSE.get()
+    if pieces is not None and resolved != sent:
+        pieces.setdefault(sent, resolved)
+
+
+def _like_spelling_of_pieces(core: str, resolved: str, pieces: dict[str, str]) -> str:
+    """``core`` resolved and written for ``like``, the caller's backslashes as they are.
+
+    The caller wrote ``core`` for ``like``, its backslashes included, and a
+    token holds none. So each piece resolved from text without a backslash
+    goes back in its place spelled for ``like``: its backslashes doubled, its
+    ``%`` and ``_`` left as they are, as around any embedded token. The rest
+    of ``core`` stays as written. Where the pieces do not rebuild
+    ``resolved`` (a URL is reassembled from its parts), ``resolved`` is
+    written as it is.
+    """
+    own = sorted((sent for sent in pieces if sent and "\\" not in sent), key=len, reverse=True)
+    if own:
+        found = re.compile("|".join(map(re.escape, own)))
+        if found.sub(lambda piece: pieces[piece.group(0)], core) == resolved:
+            return found.sub(
+                lambda piece: like_spelling(pieces[piece.group(0)], escape_wildcards=False), core
+            )
+    return resolved
 
 
 class ArgUnmasker:
@@ -603,13 +637,18 @@ class ArgUnmasker:
                 wc = re.match(r"^(%*)(.*?)(%*)$", raw)
                 if wc:
                     lead, core, trail = wc.group(1), wc.group(2), wc.group(3)
-            if field.lower() in COMPOSITE_URL_FULL:
-                resolved = self.resolve_url(core)
-            elif field.lower() in COMPOSITE_PREFIXED:
-                resolved = self.resolve_prefixed(core)
-            else:
-                vtype = FIELD_TYPES.get(field.lower())
-                resolved = self.resolve_scalar(core, vtype)
+            pieces: dict[str, str] = {}
+            scope = _RESOLVED_IN_CLAUSE.set(pieces)
+            try:
+                if field.lower() in COMPOSITE_URL_FULL:
+                    resolved = self.resolve_url(core)
+                elif field.lower() in COMPOSITE_PREFIXED:
+                    resolved = self.resolve_prefixed(core)
+                else:
+                    vtype = FIELD_TYPES.get(field.lower())
+                    resolved = self.resolve_scalar(core, vtype)
+            finally:
+                _RESOLVED_IN_CLAUSE.reset(scope)
             if resolved == core or _without_format_chars(core) != core:
                 self._refuse_unopened_token(
                     field, core, like=match.group("op").strip().lower() == "like"
@@ -645,18 +684,13 @@ class ArgUnmasker:
                 # every backslash of ``core`` is the caller's, written for
                 # ``like``, and resolving adds only the plaintext's. With no
                 # backslash of the caller's, each one is the plaintext's and is
-                # doubled; with no backslash of the plaintext's, the caller's
-                # stay as they are. With both, which is which cannot be told
-                # from the resolved text, and the filter is refused.
+                # doubled. With some, the pattern is written from the pieces
+                # resolved, each spelled in its place.
                 whole = _WHOLE_TOKEN_RE.fullmatch(core) is not None
                 if whole or "\\" not in core:
                     escaped = like_spelling(resolved, escape_wildcards=whole)
-                elif resolved.count("\\") != core.count("\\"):
-                    raise ValidationError(
-                        "a like pattern holds backslashes of its own beside a resolved value "
-                        "that holds one too, which this writer cannot tell apart; the filter "
-                        "was not sent"
-                    )
+                else:
+                    escaped = _like_spelling_of_pieces(core, resolved, pieces)
             if is_like and not quote:
                 # An unquoted pattern is quoted on the way out, as a bare
                 # comparison value is below, and keeps the ``like`` writing.

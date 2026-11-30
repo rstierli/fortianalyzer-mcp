@@ -1221,15 +1221,16 @@ class TestResolvedLiteralEscaping:
 
         assert unmasker.unmask_filter(f'msg like "%see {token}%"') == 'msg like "%see /a\\\\b%"'
 
-    def test_like_refuses_the_callers_escapes_beside_a_plaintext_backslash(
+    def test_like_keeps_the_callers_escapes_and_doubles_a_plaintext_backslash(
         self, unmasker: ArgUnmasker, engine: FPEEngine
     ):
-        """Which backslash is whose cannot be told from the resolved text, and
-        either spelling would compare against something else."""
+        """The caller's ``\\%`` stays as written and the value's backslash is
+        doubled, each where it sits."""
         token = engine.mint("url_tail", "/a\\b")
 
-        with pytest.raises(ValidationError, match="backslash"):
-            unmasker.unmask_filter(f'msg like "%100\\% {token}%"')
+        out = unmasker.unmask_filter(f'msg like "%100\\% {token}%"')
+
+        assert out == 'msg like "%100\\% /a\\\\b%"'
 
     async def test_query_logs_sends_the_callers_escapes_as_written(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path, engine: FPEEngine
@@ -1259,6 +1260,57 @@ class TestResolvedLiteralEscaping:
 
         assert out["status"] == "success", out
         assert sent == ['msg like "%100\\% edge-fw-01%"']
+
+    @pytest.mark.parametrize(
+        ("plaintext", "pattern", "expected"),
+        [
+            ("/files/report-q3", "%100\\% {t}%", 'msg like "%100\\% /files/report-q3%"'),
+            ("/files\\report-q3", "%100\\% {t}%", 'msg like "%100\\% /files\\\\report-q3%"'),
+            ("/files/report-q3", "%c:\\\\temp {t}%", 'msg like "%c:\\\\temp /files/report-q3%"'),
+            (
+                "/files\\report-q3",
+                "%c:\\\\temp {t}%",
+                'msg like "%c:\\\\temp /files\\\\report-q3%"',
+            ),
+        ],
+        ids=["escaped-percent", "escaped-percent-value-backslash", "escaped-backslash", "both"],
+    )
+    async def test_query_logs_spells_the_value_in_place_beside_the_callers_escapes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path,
+        engine: FPEEngine,
+        plaintext: str,
+        pattern: str,
+        expected: str,
+    ):
+        """The caller's own escapes beside an embedded token go out as written,
+        and a backslash of the value is doubled in its place."""
+        import os
+
+        import fortianalyzer_mcp.server as server_module
+        from tests.test_masking_argument_echo import PermissiveClient, _masked_server
+
+        if os.environ.get("FAZ_TOOL_MODE") == "dynamic":
+            pytest.skip("reads the full-mode tool set off the shared server")
+        sent: list[Any] = []
+
+        class Recording(PermissiveClient):
+            async def logsearch_start(self, *args: Any, **kwargs: Any) -> dict:
+                sent.append(kwargs.get("filter"))
+                return {"tid": 4242}
+
+        _, sweep = _masked_server(monkeypatch, tmp_path, mask_device_identity=False)
+        monkeypatch.setattr(server_module, "faz_client", Recording())
+        token = engine.mint("url_tail", plaintext)
+
+        out = await sweep.tools["query_logs"](
+            time_range="2024-01-01 00:00:00|2024-01-02 00:00:00",
+            filter=f'msg like "{pattern.format(t=token)}"',
+        )
+
+        assert out["status"] == "success", out
+        assert sent == [expected]
 
     @pytest.mark.parametrize(
         ("template", "plaintext", "expected"),
