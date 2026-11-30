@@ -226,8 +226,15 @@ only ("1-hour", "6-hour", "12-hour", "24-hour", "1-day", "7-day", "30-day",
 "90-day"), plus the appliance's own "last-N-hours/-days/-weeks/-months"
 spelling and custom pairs; sub-hour presets are a hard error there.
 
-Relative windows are anchored on the appliance's newest ingested log, not on
-your clock, because FortiAnalyzer reads naive timestamps in its own timezone.
+Where a relative window ends depends on the tool. query_logs (and
+fetch_more_logs, which reuses its window) and analyze_policy_traffic end it at
+the appliance's newest ingested log, or at this server's clock when no log
+time is found. run_report and run_and_wait_report pass the period to the
+appliance to resolve. Every other tool (alerts, incidents, FortiView,
+get_report_history, search_ips_logs, UEBA) ends it at this server's clock. So
+with the newest log three days old, query_logs and get_alerts given the same
+"1-hour" cover different hours. The bounds go out in the appliance's
+timezone, because FortiAnalyzer reads naive timestamps in its own.
 
 ## Response size
 

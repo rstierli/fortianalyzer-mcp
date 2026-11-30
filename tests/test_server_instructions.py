@@ -325,6 +325,55 @@ def test_the_guide_does_not_claim_every_read_tool_takes_fields(instructions: str
     assert "Every read tool takes" not in instructions
 
 
+def test_the_log_clock_anchor_names_the_tools_that_use_it(instructions: str) -> None:
+    """The guide said every relative window ends at the newest ingested log (#204).
+
+    Only the tools that call resolve_time_window do that. The others end the
+    window at this server's clock, so with the newest log three days old,
+    query_logs and get_alerts given the same "1-hour" cover different hours.
+    Derived from the tool bodies, so a tool that starts or stops calling
+    resolve_time_window fails this test until the guide's sentence on the
+    log clock names exactly those tools.
+    """
+    import ast
+    import pathlib
+    import re
+
+    import fortianalyzer_mcp.tools as tools_pkg
+    from fortianalyzer_mcp.server import TOOL_CATALOGUE_NAMES
+
+    root = pathlib.Path(next(iter(tools_pkg.__path__)))
+    anchored = {
+        node.name
+        for path in root.glob("*.py")
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
+        and not node.name.startswith("_")
+        and any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "resolve_time_window"
+            for call in ast.walk(node)
+        )
+    }
+
+    assert anchored, "sanity: some tool must anchor on the log clock"
+    assert "Relative windows are anchored on the appliance's newest ingested log" not in (
+        instructions
+    )
+    section = instructions.split("## time_range vocabularies")[1].split("## ")[0]
+    assert "Where a relative window ends" in section
+    clause = section.split("Where a relative window ends")[1].split("newest ingested log")[0]
+    named = {name for name in TOOL_CATALOGUE_NAMES if re.search(rf"\b{name}\b", clause)}
+    # fetch_more_logs pages a query_logs handle and reuses that handle's
+    # window, so the guide names it beside query_logs although it does not
+    # call resolve_time_window itself.
+    assert "fetch_more_logs" not in anchored
+    assert named - {"fetch_more_logs"} == anchored, (
+        f"the guide names {sorted(named)} on the log clock; the code anchors {sorted(anchored)}"
+    )
+
+
 def test_response_size_and_projection_do_not_contradict_each_other(instructions: str) -> None:
     """Two sections, six lines apart, said opposite things about the default.
 
