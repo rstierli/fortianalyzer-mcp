@@ -107,6 +107,11 @@ _SUBJECT_LOOKUP_WINDOW = "30-day"
 # The page of context incidents triage checks an alert's membership against.
 _CONTEXT_INCIDENT_LIMIT = 50
 
+# The page of attachments read per incident, and the page of alerts
+# incident_summary scans for linkage keys when attachments give none.
+_ATTACHMENT_PAGE_LIMIT = 200
+_SUMMARY_ALERT_SCAN_LIMIT = 500
+
 
 async def _gather_bounded[T](
     coros: list[Coroutine[Any, Any, T]], limit: int = _ATTACH_CONCURRENCY
@@ -251,7 +256,10 @@ def _first_record(payload: Any) -> dict[str, Any] | None:
 
 
 async def _fetch_attached_alerts(
-    adom: str | None, incid: str, limit: int = 200, warnings: list[str] | None = None
+    adom: str | None,
+    incid: str,
+    limit: int = _ATTACHMENT_PAGE_LIMIT,
+    warnings: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Alerts attached to an incident, via incident attachments.
 
@@ -889,6 +897,9 @@ async def run_incident_summary(params: IncidentSummaryParams) -> IncidentSummary
     evidence: list[AlertEvidence] = []
     incid = str(incident.get("incid") or params.incident_id)
     linked, attach_err = await _fetch_attached_alerts(params.adom, incid, warnings=warnings)
+    # A full page of either read may hold back linked alerts, and neither
+    # endpoint says so (#204). A full attachment page has its own warning.
+    alerts_found_is_lower_bound = len(linked) >= _ATTACHMENT_PAGE_LIMIT
     if attach_err is not None or not linked:
         if attach_err is not None:
             warnings.append(
@@ -896,14 +907,27 @@ async def run_incident_summary(params: IncidentSummaryParams) -> IncidentSummary
                 "fell back to linkage-key matching"
             )
         alerts_res, err = await _call(
-            get_alerts, adom=params.adom, time_range=params.time_range, limit=500, fields=["*"]
+            get_alerts,
+            adom=params.adom,
+            time_range=params.time_range,
+            limit=_SUMMARY_ALERT_SCAN_LIMIT,
+            fields=["*"],
         )
         if alerts_res is None:
             warnings.append(f"related alerts unavailable: {err}")
         else:
+            scanned = alerts_res.get("data") or []
+            if len(scanned) >= _SUMMARY_ALERT_SCAN_LIMIT:
+                alerts_found_is_lower_bound = True
+                warnings.append(
+                    f"alert page filled at limit {_SUMMARY_ALERT_SCAN_LIMIT}; alerts_found "
+                    "counts the linked alerts among the first "
+                    f"{_SUMMARY_ALERT_SCAN_LIMIT} alerts returned for the window and is a "
+                    "lower bound"
+                )
             incident_ids = _ids_of(incident, ("incid",)) or {incid}
             declared = _ids_of(incident, _INCIDENT_ALERT_KEYS)
-            for alert in alerts_res.get("data") or []:
+            for alert in scanned:
                 alert_id = next(iter(_ids_of(alert, ("alertid",))), None)
                 if (declared and alert_id in declared) or (
                     incident_ids & _ids_of(alert, _ALERT_INCIDENT_KEYS)
@@ -972,6 +996,7 @@ async def run_incident_summary(params: IncidentSummaryParams) -> IncidentSummary
             "alerts_found": alerts_found,
             "evidence_logs": sum(len(e.logs) for e in evidence),
         },
+        alerts_found_is_lower_bound=alerts_found_is_lower_bound,
         time_range=params.time_range,
         warnings=warnings,
     )

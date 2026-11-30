@@ -460,6 +460,12 @@ class IncidentSummary(BaseModel):
         description="alerts listed, alerts_found (linked alerts found, before the "
         "max_alerts cut) and evidence_logs of the listed alerts"
     )
+    alerts_found_is_lower_bound: bool = Field(
+        default=False,
+        description="True when the page the linked alerts were read from filled at its "
+        "limit (200 attachments, or 500 alerts on the linkage-key fallback): "
+        "alerts_found then counts the alerts on that page, and more may be linked",
+    )
     time_range: str
     warnings: list[str] = Field(default_factory=list)
 

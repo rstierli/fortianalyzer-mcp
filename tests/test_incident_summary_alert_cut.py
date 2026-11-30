@@ -10,8 +10,9 @@ many were found; ``counts.alerts`` stays the number listed.
 
 from __future__ import annotations
 
+import json
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from tests.conftest import import_dispatcher_isolated
 
@@ -68,3 +69,96 @@ async def test_no_cut_counts_every_alert() -> None:
 
     assert result["counts"] == {"alerts": 3, "alerts_found": 3, "evidence_logs": 3}
     assert not any("left out" in w for w in result["warnings"])
+
+
+# alerts_found is a lower bound when the page it was read from filled. The
+# linkage-key fallback reads one page of 500 alerts, the attachment route one
+# page of 200 attachments, and neither endpoint says what lies behind it.
+
+SCAN_FILLED = (
+    "alert page filled at limit 500; alerts_found counts the linked alerts among the "
+    "first 500 alerts returned for the window and is a lower bound"
+)
+ATTACHMENTS_FILLED = (
+    "incident inc-001: attachment page filled at limit 200; correlated alerts may be incomplete"
+)
+
+
+async def _summary_from_scan(scanned: int, linked: int) -> dict[str, Any]:
+    """The fallback route: ``scanned`` alerts read, the first ``linked`` of them linked."""
+    alerts = [
+        {"alertid": f"alert-{i}", "timestamp": 1704067000 + i}
+        | ({"incids": ["inc-001"]} if i < linked else {})
+        for i in range(scanned)
+    ]
+    with (
+        patch("fortianalyzer_mcp.server.get_faz_client", return_value=None),
+        patch(GET_INCIDENT, autospec=True, return_value=_ok(data=INCIDENT)),
+        patch(GET_ALERTS, autospec=True, return_value=_ok(data=alerts)),
+        patch(GET_ALERT_LOGS, autospec=True, return_value=_ok(data=[])),
+    ):
+        reply = await faz_skill(
+            skill="incident_summary",
+            params={"incident_id": "inc-001", "include_top_threats": False},
+        )
+    assert reply["status"] == "success", reply
+    return reply["result"]
+
+
+async def _summary_from_attachments(attached: int) -> dict[str, Any]:
+    """The attachment route: the client's GET answers ``attached`` alertevent rows."""
+    records = [
+        {
+            "attachtype": "alertevent",
+            "attachsrcid": f"alert-{i}",
+            "data": json.dumps({"alertid": f"alert-{i}", "timestamp": 1704067000 + i}),
+        }
+        for i in range(attached)
+    ]
+    client = MagicMock()
+    client.get = AsyncMock(return_value={"data": records})
+    with (
+        patch("fortianalyzer_mcp.server.get_faz_client", return_value=client),
+        patch(GET_INCIDENT, autospec=True, return_value=_ok(data=INCIDENT)),
+        patch(GET_ALERTS, autospec=True) as get_alerts,
+        patch(GET_ALERT_LOGS, autospec=True, return_value=_ok(data=[])),
+    ):
+        reply = await faz_skill(
+            skill="incident_summary",
+            params={"incident_id": "inc-001", "include_top_threats": False},
+        )
+    get_alerts.assert_not_called()
+    assert reply["status"] == "success", reply
+    return reply["result"]
+
+
+async def test_a_full_alert_page_makes_alerts_found_a_lower_bound() -> None:
+    result = await _summary_from_scan(scanned=500, linked=2)
+
+    assert result["counts"]["alerts_found"] == 2
+    assert result["alerts_found_is_lower_bound"] is True
+    assert SCAN_FILLED in result["warnings"]
+
+
+async def test_a_full_attachment_page_makes_alerts_found_a_lower_bound() -> None:
+    result = await _summary_from_attachments(attached=200)
+
+    assert result["counts"]["alerts_found"] == 200
+    assert result["alerts_found_is_lower_bound"] is True
+    assert ATTACHMENTS_FILLED in result["warnings"]
+
+
+async def test_an_alert_page_that_did_not_fill_is_not_a_lower_bound() -> None:
+    result = await _summary_from_scan(scanned=499, linked=2)
+
+    assert result["counts"]["alerts_found"] == 2
+    assert result["alerts_found_is_lower_bound"] is False
+    assert SCAN_FILLED not in result["warnings"]
+
+
+async def test_an_attachment_page_that_did_not_fill_is_not_a_lower_bound() -> None:
+    result = await _summary_from_attachments(attached=199)
+
+    assert result["counts"]["alerts_found"] == 199
+    assert result["alerts_found_is_lower_bound"] is False
+    assert ATTACHMENTS_FILLED not in result["warnings"]
