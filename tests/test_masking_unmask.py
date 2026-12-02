@@ -1236,12 +1236,381 @@ class TestResolvedLiteralEscaping:
         self, unmasker: ArgUnmasker, engine: FPEEngine
     ):
         """A URL is put back together from its parts, an IPv6 host in
-        brackets, so its pieces do not rebuild it in place."""
+        brackets, and the caller's escape after the host stays as written."""
         token = engine.mint("ipv6", "2001:db8::1")
 
         out = unmasker.unmask_filter(f'url like "%http://{token}/a\\_b%"')
 
         assert out == 'url like "%http://[2001:db8::1]/a\\_b%"'
+
+    def test_like_keeps_the_callers_wildcards_in_a_reassembled_url(
+        self, unmasker: ArgUnmasker, engine: FPEEngine
+    ):
+        """Green before the fix too: the caller's ``_`` after an IPv6 host
+        stays a wildcard."""
+        token = engine.mint("ipv6", "2001:db8::1")
+
+        out = unmasker.unmask_filter(f'url like "%http://{token}/a_b%"')
+
+        assert out == 'url like "%http://[2001:db8::1]/a_b%"'
+
+    @pytest.mark.parametrize(
+        ("vtype", "plaintext", "template", "expected"),
+        [
+            (
+                "username",
+                "svc_backup",
+                'msg like "%User {t} failed%"',
+                'msg like "%User svc\\_backup failed%"',
+            ),
+            (
+                "username",
+                "svc_backup",
+                '!(msg like "%User {t} failed%")',
+                '!(msg like "%User svc\\_backup failed%")',
+            ),
+            (
+                "hostname",
+                "db_01",
+                'hostname like "%branch.{t}%"',
+                'hostname like "%branch.db\\_01%"',
+            ),
+            (
+                "username",
+                "svc_backup",
+                'user like "%corp\\\\{t}%"',
+                'user like "%corp\\\\svc\\_backup%"',
+            ),
+            ("url_tail", "/q?a=100%25", 'msg like "%see {t}%"', 'msg like "%see /q?a=100\\%25%"'),
+            (
+                "username",
+                "svc_backup",
+                'groupby1 like "%user:{t}%"',
+                'groupby1 like "%user:svc\\_backup%"',
+            ),
+            (
+                "domain",
+                "_ldap.example.com",
+                'hostname like "%{t}%"',
+                'hostname like "%\\_ldap.example.com%"',
+            ),
+            (
+                "email_local",
+                "jane_doe@example.com",
+                'user like "%{t}%"',
+                'user like "%jane\\_doe@example.com%"',
+            ),
+            (
+                "username",
+                "svc_backup",
+                'msg like "%{t} o_ {t}%"',
+                'msg like "%svc\\_backup o_ svc\\_backup%"',
+            ),
+        ],
+        ids=[
+            "in-free-text",
+            "in-free-text-negated",
+            "after-a-name",
+            "after-the-callers-backslash",
+            "percent-in-free-text",
+            "group-by",
+            "whole-domain",
+            "whole-email",
+            "written-twice",
+        ],
+    )
+    def test_like_escapes_the_plaintexts_own_wildcard_characters_in_its_place(
+        self,
+        unmasker: ArgUnmasker,
+        engine: FPEEngine,
+        vtype: str,
+        plaintext: str,
+        template: str,
+        expected: str,
+    ):
+        """A value resolved inside a longer pattern, or from a token that is not
+        written as a marker, is the plaintext's own as a whole token's is: a
+        bare ``_`` matched any character and a bare ``%`` any run, so the
+        pattern matched rows the caller did not ask for, and under ``!(...)``
+        left out rows the caller wanted."""
+        token = engine.mint(vtype, plaintext)
+
+        assert unmasker.unmask_filter(template.format(t=token)) == expected
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (
+                "https://www.example.com/q?a_b=100%25",
+                'url like "%https://www.example.com/q?a\\_b=100\\%25%"',
+            ),
+            ("http://[2001:db8::1]/q?a_b=1", 'url like "%http://[2001:db8::1]/q?a\\_b=1%"'),
+            (
+                "https://[2001:db8::1]:8443/x_y%20z",
+                'url like "%https://[2001:db8::1]:8443/x\\_y\\%20z%"',
+            ),
+        ],
+        ids=["named-host", "ipv6-host", "ipv6-host-and-port"],
+    )
+    def test_like_escapes_the_wildcard_characters_of_a_whole_masked_url(
+        self, unmasker: ArgUnmasker, masker: OutputMasker, url: str, expected: str
+    ):
+        """A masked URL is resolved in parts and put back together, an IPv6
+        host in brackets, so it is never one token. Its ``%`` and ``_`` are the
+        URL's own all the same, and percent-encoding makes ``%`` common."""
+        masked = masker.mask_result({"url": url})["url"]
+
+        assert unmasker.unmask_filter(f'url like "%{masked}%"') == expected
+
+    def test_like_spells_the_path_of_an_ipv6_url_in_its_place(
+        self, unmasker: ArgUnmasker, engine: FPEEngine
+    ):
+        """The host comes back in brackets and the path is spelled for
+        ``like`` where it sits: its backslash doubled, its ``_`` escaped."""
+        host = engine.mint("ipv6", "2001:db8::1")
+        tail = engine.mint("url_tail", "/a\\b_c")
+
+        out = unmasker.unmask_filter(f'url like "%http://{host}/{tail}%"')
+
+        assert out == 'url like "%http://[2001:db8::1]/a\\\\b\\_c%"'
+
+    def test_like_tells_a_tokens_own_underscore_from_the_callers_wildcard(
+        self, unmasker: ArgUnmasker, engine: FPEEngine
+    ):
+        """A token's payload can hold ``_``. That one goes with the token; the
+        caller's ``_`` beside it stays a wildcard."""
+        token = engine.mint("hostname", "db_01")
+        assert "_" in token
+
+        assert unmasker.unmask_filter(f'msg like "%o_ {token} now%"') == (
+            'msg like "%o_ db\\_01 now%"'
+        )
+
+    def test_like_spells_each_part_of_a_group_by_value_in_its_place(
+        self, unmasker: ArgUnmasker, engine: FPEEngine
+    ):
+        """Each part between the commas is resolved on its own, and the part
+        as a whole holds the caller's ``_``: only the token in it is a piece."""
+        token = engine.mint("username", "svc_backup")
+
+        assert unmasker.unmask_filter(f'groupby1 like "%user:x_.{token},x_.{token}%"') == (
+            'groupby1 like "%user:x_.svc\\_backup,x_.svc\\_backup%"'
+        )
+
+    @pytest.mark.parametrize(
+        ("vtype", "plaintext", "pattern", "expected"),
+        [
+            ("username", "svc_backup", "%{t}\\_old%", "%svc\\_backup\\_old%"),
+            ("username", "svc_backup", "%acct\\_ {t}%", "%acct\\_ svc\\_backup%"),
+            ("url_tail", "/a\\b_c", "%x_ {t}%", "%x_ /a\\\\b\\_c%"),
+        ],
+        ids=["escape-after", "escape-before", "wildcard-beside-backslash"],
+    )
+    def test_like_spells_the_plaintext_in_its_place_beside_the_callers_own_syntax(
+        self,
+        unmasker: ArgUnmasker,
+        engine: FPEEngine,
+        vtype: str,
+        plaintext: str,
+        pattern: str,
+        expected: str,
+    ):
+        """The caller's escapes and wildcards go out as written, and the
+        plaintext is spelled for ``like`` where it sits: its backslash
+        doubled, its ``%`` and ``_`` escaped."""
+        token = engine.mint(vtype, plaintext)
+
+        out = unmasker.unmask_filter(f'msg like "{pattern.format(t=token)}"')
+
+        assert out == f'msg like "{expected}"'
+
+    @pytest.mark.parametrize(
+        ("template", "expected"),
+        [
+            ('msg like "% {t} %"', 'msg like "% svc\\_backup %"'),
+            ('user like "% {t} %"', 'user like "% svc\\_backup %"'),
+            ('groupby1 like "%user: {t}%"', 'groupby1 like "%user: svc\\_backup%"'),
+            (
+                'groupby1 like "%user:{t}, {t}%"',
+                'groupby1 like "%user:svc\\_backup, svc\\_backup%"',
+            ),
+            (
+                'groupby1 like "%user: {t},{t}%"',
+                'groupby1 like "%user: svc\\_backup,svc\\_backup%"',
+            ),
+            (
+                'groupby1 like "%user:{t} ,{t}%"',
+                'groupby1 like "%user:svc\\_backup ,svc\\_backup%"',
+            ),
+        ],
+        ids=[
+            "free-text",
+            "a-name",
+            "group-by-colon",
+            "group-by-comma",
+            "one-place-of-two",
+            "before-a-group-by-comma",
+        ],
+    )
+    def test_like_keeps_the_callers_spaces_around_a_resolved_value(
+        self, unmasker: ArgUnmasker, engine: FPEEngine, template: str, expected: str
+    ):
+        """The spaces are the caller's text: ``"% <token> %"`` asks for the
+        value between spaces. Resolving reads a value without its outer
+        spaces, and they were dropped, so the pattern matched the value
+        glued to other text as well."""
+        token = engine.mint("username", "svc_backup")
+
+        assert unmasker.unmask_filter(template.format(t=token)) == expected
+
+    def test_like_keeps_the_callers_spaces_around_a_masked_url(
+        self, unmasker: ArgUnmasker, engine: FPEEngine
+    ):
+        host = engine.mint("hostname", "www.example.com")
+        tail = engine.mint("url_tail", "/q?a_b=1")
+
+        out = unmasker.unmask_filter(f'url like "% https://{host}/{tail} %"')
+
+        assert out == 'url like "% https://www.example.com/q?a\\_b=1 %"'
+
+    def test_like_leaves_an_address_typed_in_clear_as_written(self, unmasker: ArgUnmasker):
+        """An address field reads its value without the outer spaces. Nothing
+        resolves here, so the pattern goes out as the caller wrote it, its
+        spaces and its ``_`` wildcard included."""
+        assert unmasker.unmask_filter('srcip like "% 192.0.2._ %"') == (
+            'srcip like "% 192.0.2._ %"'
+        )
+
+    def test_like_keeps_the_wildcard_of_an_address_typed_in_clear_beside_a_token(
+        self, unmasker: ArgUnmasker, engine: FPEEngine
+    ):
+        """Green before the fix too. The address typed in clear only loses its
+        outer space when it is read, so it is not a piece, and the caller's
+        ``_`` in it stays a wildcard. Known gap, named in the changelog: the
+        space after the colon is still dropped here."""
+        token = engine.mint("ipv4", "192.0.2.10")
+
+        out = unmasker.unmask_filter(f'groupby1 like "%srcip: 192.0.2._,{token}%"')
+
+        assert out == 'groupby1 like "%srcip:192.0.2._,192.0.2.10%"'
+
+    def test_like_spells_the_path_after_an_ipv6_address_typed_in_clear(self, engine: FPEEngine):
+        """With the v1 window closed, an address in brackets is the caller's
+        own and is not a piece; the path token after it is."""
+        unmasker = ArgUnmasker(FPEEngine(KEY, accept_v1_tokens=False))
+        tail = engine.mint("url_tail", "/q?a_b=1")
+
+        out = unmasker.unmask_filter(f'url like "%http://[2001:db8::1]/{tail}%"')
+
+        assert out == 'url like "%http://[2001:db8::1]/q?a\\_b=1%"'
+
+    @pytest.mark.parametrize("joint", ["-", ".", "~"], ids=["dash", "dot", "tilde"])
+    def test_like_keeps_the_callers_underscore_after_a_token_and_a_joint(
+        self, engine: FPEEngine, joint: str
+    ):
+        """A token and the caller's text joined by ``-``, ``.`` or ``~`` have
+        the shape of one token as a whole, and all of it was escaped, the
+        caller's ``_`` included. The pieces rebuild the value, so only the
+        plaintext is escaped now. With the v1 window closed: with it open,
+        the whole value is read as one v1 token."""
+        unmasker = ArgUnmasker(FPEEngine(KEY, accept_v1_tokens=False))
+        token = engine.mint("username", "svc_backup")
+
+        out = unmasker.unmask_filter(f'msg like "%{token}{joint}a_b%"')
+
+        assert out == f'msg like "%svc\\_backup{joint}a_b%"'
+
+    def test_like_spells_a_token_shaped_value_whole_where_its_pieces_do_not_rebuild_it(
+        self, engine: FPEEngine
+    ):
+        """Green before the fix too. Known gap, named in the changelog: the
+        second copy of the token is glued to ``x`` and does not resolve, so
+        the pieces do not rebuild the value, and the value has the shape of
+        one token. All of it is escaped: the plaintext's ``_`` and the ``_``
+        in the caller's copy of the token alike."""
+        unmasker = ArgUnmasker(FPEEngine(KEY, accept_v1_tokens=False))
+        token = engine.mint("hostname", "db_01")
+        assert "_" in token
+
+        copy = token.replace("_", "\\_")
+
+        out = unmasker.unmask_filter(f'msg like "%{token}-{token}x%"')
+
+        assert out == f'msg like "%db\\_01-{copy}x%"'
+
+    @pytest.mark.parametrize(
+        ("template", "expected"),
+        [
+            ('msg like "%\t{t}\t%"', 'msg like "%svc\\_backup%"'),
+            ('srcip like "%\t192.0.2._\t%"', 'srcip like "%192.0.2._%"'),
+        ],
+        ids=["around-a-token", "around-an-address-typed-in-clear"],
+    )
+    def test_like_drops_the_callers_tabs_beside_the_wildcards_as_before(
+        self, unmasker: ArgUnmasker, engine: FPEEngine, template: str, expected: str
+    ):
+        """Known gap, named in the changelog: only the caller's spaces are
+        kept. A tab next to the wildcards is still dropped, as before; a tab
+        that stays in the value with a token resolved there is a control
+        character, which refuses the filter."""
+        token = engine.mint("username", "svc_backup")
+
+        assert unmasker.unmask_filter(template.format(t=token)) == expected
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("{tail}", 'url like "%https://my_host.example.com/a\\\\b_c%"'),
+            ("a\\_b", 'url like "%https://my_host.example.com/a\\_b%"'),
+        ],
+        ids=["no-backslash-of-the-callers", "a-backslash-of-the-callers"],
+    )
+    def test_like_writes_a_url_its_pieces_do_not_rebuild_as_before(
+        self, unmasker: ArgUnmasker, engine: FPEEngine, path: str, expected: str
+    ):
+        """Known gap, named in the changelog. The scheme of a URL is written
+        back lower-cased, so a re-cased one does not rebuild from its pieces,
+        and which ``%`` and ``_`` are whose cannot be told: the plaintext's
+        ``_`` goes out bare here. Without a backslash of the caller's, the
+        plaintext's backslash is still doubled; with one, the value is
+        written as resolved."""
+        host = engine.mint("hostname", "my_host.example.com")
+        tail = engine.mint("url_tail", "/a\\b_c")
+
+        out = unmasker.unmask_filter(f'url like "%HTTPS://{host}/{path.format(tail=tail)}%"')
+
+        assert out == expected
+
+    @pytest.mark.parametrize(
+        ("field", "op", "value", "expected"),
+        [
+            ("msg", "contains", "User {t} failed", 'msg like "%User svc\\_backup failed%"'),
+            ("msg", "not_contains", "User {t} failed", '!(msg like "%User svc\\_backup failed%")'),
+            ("hostname", "contains", "branch.{h}", 'hostname like "%branch.db\\_01%"'),
+            ("hostname", "not_contains", "branch.{h}", '!(hostname like "%branch.db\\_01%")'),
+        ],
+        ids=["free-text", "free-text-negated", "a-name", "a-name-negated"],
+    )
+    def test_contains_condition_writes_the_resolved_value_as_literal_text(
+        self,
+        unmasker: ArgUnmasker,
+        engine: FPEEngine,
+        field: str,
+        op: str,
+        value: str,
+        expected: str,
+    ):
+        """Green before the fix too: a condition's value is literal text, so
+        the plaintext's ``%`` and ``_`` were already escaped there."""
+        from fortianalyzer_mcp.query.filters import compile_to_string
+
+        user = engine.mint("username", "svc_backup")
+        host = engine.mint("hostname", "db_01")
+        condition = FilterCondition(field=field, op=op, value=value.format(t=user, h=host))
+
+        sent, _ = compile_to_string([unmasker.unmask_filter_conditions(condition)], "traffic")
+
+        assert sent == expected
 
     async def test_query_logs_sends_the_callers_escapes_as_written(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path, engine: FPEEngine
@@ -1322,6 +1691,78 @@ class TestResolvedLiteralEscaping:
 
         assert out["status"] == "success", out
         assert sent == [expected]
+
+    @pytest.mark.parametrize(
+        ("vtype", "plaintext", "pattern", "expected"),
+        [
+            (
+                "username",
+                "svc_backup",
+                "%User {t} failed%",
+                'msg like "%User svc\\_backup failed%"',
+            ),
+            ("username", "svc_backup", "%pre_ {t}\\_old%", 'msg like "%pre_ svc\\_backup\\_old%"'),
+            ("username", "svc_backup", "% {t} %", 'msg like "% svc\\_backup %"'),
+            (
+                "url_tail",
+                "/files\\report_q3",
+                "%c:\\\\temp {t}%",
+                'msg like "%c:\\\\temp /files\\\\report\\_q3%"',
+            ),
+        ],
+        ids=["plaintext-underscore", "beside-the-callers-syntax", "spaces", "backslashes"],
+    )
+    @pytest.mark.parametrize("fails", [False, True], ids=["answered", "appliance-error"])
+    async def test_query_logs_spells_the_value_in_place_and_echoes_the_callers_token(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path,
+        engine: FPEEngine,
+        vtype: str,
+        plaintext: str,
+        pattern: str,
+        expected: str,
+        fails: bool,
+    ):
+        """The filter sent spells the value for ``like`` in its place. What the
+        answer echoes is the caller's token, also where the appliance quotes
+        the filter it was sent in an error: the escaped spelling of the value
+        is found inside the longer pattern."""
+        import os
+
+        import fortianalyzer_mcp.server as server_module
+        from fortianalyzer_mcp.utils.validation import like_spelling
+        from tests.test_masking_argument_echo import PermissiveClient, _masked_server
+
+        if os.environ.get("FAZ_TOOL_MODE") == "dynamic":
+            pytest.skip("reads the full-mode tool set off the shared server")
+        sent: list[Any] = []
+
+        class Recording(PermissiveClient):
+            async def logsearch_start(self, *args: Any, **kwargs: Any) -> dict:
+                sent.append(kwargs.get("filter"))
+                if fails:
+                    raise RuntimeError(f"filter rejected: {kwargs.get('filter')}")
+                return {"tid": 4242}
+
+        _, sweep = _masked_server(monkeypatch, tmp_path, mask_device_identity=False)
+        monkeypatch.setattr(server_module, "faz_client", Recording())
+        token = engine.mint(vtype, plaintext)
+        caller = f'msg like "{pattern.format(t=token)}"'
+
+        out = await sweep.tools["query_logs"](
+            time_range="2024-01-01 00:00:00|2024-01-02 00:00:00", filter=caller
+        )
+
+        assert sent == [expected]
+        if fails:
+            assert out["status"] == "error", out
+            assert token in out["message"]
+            assert plaintext not in out["message"]
+            assert like_spelling(plaintext) not in out["message"]
+        else:
+            assert out["status"] == "success", out
+            assert out["filter"] == caller
 
     @pytest.mark.parametrize(
         ("template", "plaintext", "expected"),

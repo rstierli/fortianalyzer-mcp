@@ -148,8 +148,9 @@ _FILTER_CLAUSE_RE = re.compile(
 )
 _FILTER_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 #: A value that is exactly one masking token, by shape: marker, key id, payload
-#: and, for a v2 token, the tag. Used only to tell a plaintext's own ``%`` and
-#: ``_`` from the caller's text around an embedded token; it resolves nothing.
+#: and, for a v2 token, the tag. Under ``like``, a clause value of this shape
+#: whose pieces do not rebuild it is spelled whole, every ``%`` and ``_``
+#: escaped (:func:`_like_spelling_of_pieces`); it resolves nothing.
 #: Case-insensitive like ``_V2_SHAPE_RE``: a token whose marker came back
 #: re-cased still resolves, and its plaintext's wildcards must still be escaped.
 _WHOLE_TOKEN_RE = re.compile(
@@ -255,9 +256,10 @@ def recording_resolved_values() -> Iterator[dict[str, str]]:
 
 
 #: What one filter clause resolved, ``{text sent: what it resolved to}``, each
-#: as it stands. A ``like`` pattern holds the caller's text and the resolved
-#: values side by side, and is spelled from these pieces
-#: (:func:`_like_spelling_of_pieces`).
+#: as it stands, an IPv6 URL host in the brackets it is written back in. A
+#: value that only lost its outer whitespace is not in it. A ``like`` pattern
+#: holds the caller's text and the resolved values side by side, and is spelled
+#: from these pieces (:func:`_like_spelling_of_pieces`).
 _RESOLVED_IN_CLAUSE: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "faz_masking_resolved_in_clause", default=None
 )
@@ -268,35 +270,68 @@ def _note_resolved(sent: str, resolved: str) -> None:
 
     Both without their outer whitespace: a tool strips an argument before it
     quotes it, and the output side looks for the value as it is recorded.
-    Inside a filter clause, also for that clause, as they stand.
+    Inside a filter clause, also for that clause, as they stand, unless
+    nothing but the outer whitespace was dropped.
     """
     record = _RESOLVED_FOR_CALL.get()
     if record is not None and resolved != sent:
         record.setdefault(resolved.strip(), sent.strip())
     pieces = _RESOLVED_IN_CLAUSE.get()
-    if pieces is not None and resolved != sent:
+    if pieces is not None and resolved not in (sent, sent.strip()):
         pieces.setdefault(sent, resolved)
 
 
 def _like_spelling_of_pieces(core: str, resolved: str, pieces: dict[str, str]) -> str:
-    """``core`` resolved and written for ``like``, the caller's backslashes as they are.
+    """``core`` resolved and written for ``like``, the caller's text as written.
 
-    The caller wrote ``core`` for ``like``, its backslashes included, and a
-    token holds none. So each piece resolved from text without a backslash
-    goes back in its place spelled for ``like``: its backslashes doubled, its
-    ``%`` and ``_`` left as they are, as around any embedded token. The rest
-    of ``core`` stays as written. Where the pieces do not rebuild
-    ``resolved`` (a URL is reassembled from its parts), ``resolved`` is
-    written as it is.
+    The caller wrote ``core`` for ``like``: its ``%`` and ``_`` are wildcards
+    and its backslashes escapes. What a piece resolved to is the plaintext's
+    own, so each piece goes back in its place spelled for ``like``: its
+    backslashes doubled, its ``%`` and ``_`` escaped (a ``_`` in a token's
+    payload goes with the token), the spaces the caller wrote around it kept.
+    A value with a shorter piece inside it is not a piece: the rest of it is
+    the caller's text. A resolver reads a value without the spaces at its two
+    ends, so the pieces also rebuild ``resolved`` when they differ from it
+    only by those; the caller's spaces are then kept too, and with no piece at
+    all ``core`` goes out as written.
+
+    Where the pieces do not rebuild ``resolved`` (a URL is written back with
+    its scheme lower-cased and its port as a number), which ``%`` and ``_``
+    are whose cannot be told. A ``core`` with the shape of one token is then
+    spelled whole, all of it escaped. Otherwise, with a backslash of the
+    caller's, ``resolved`` is written as it is; without one, its backslashes
+    are doubled and its ``%`` and ``_`` are left as they are.
     """
-    own = sorted((sent for sent in pieces if sent and "\\" not in sent), key=len, reverse=True)
+    own = sorted(
+        (
+            sent
+            for sent in pieces
+            if sent
+            and not any(
+                0 < len(other.strip()) < len(sent.strip()) and other.strip() in sent
+                for other in pieces
+            )
+        ),
+        key=len,
+        reverse=True,
+    )
+    rebuilt, spelled = core, core
     if own:
         found = re.compile("|".join(map(re.escape, own)))
-        if found.sub(lambda piece: pieces[piece.group(0)], core) == resolved:
-            return found.sub(
-                lambda piece: like_spelling(pieces[piece.group(0)], escape_wildcards=False), core
-            )
-    return resolved
+        rebuilt = found.sub(lambda piece: pieces[piece.group(0)], core)
+        spelled = found.sub(
+            lambda piece: piece.group(0).replace(
+                piece.group(0).strip(" "), like_spelling(pieces[piece.group(0)]), 1
+            ),
+            core,
+        )
+    if resolved in (rebuilt, rebuilt.strip(" ")):
+        return spelled
+    if _WHOLE_TOKEN_RE.fullmatch(core):
+        return like_spelling(resolved)
+    if "\\" in core:
+        return resolved
+    return like_spelling(resolved, escape_wildcards=False)
 
 
 class ArgUnmasker:
@@ -501,6 +536,11 @@ class ArgUnmasker:
         _note_resolved(tail, resolved_tail)
         if ":" in resolved_host:  # IPv6 literal: re-bracket
             resolved_host = f"[{resolved_host}]"
+            # The clause's piece is the host as it is written back; the call's
+            # record keeps the bare address, which a reply can name alone.
+            pieces = _RESOLVED_IN_CLAUSE.get()
+            if pieces is not None and host in pieces:
+                pieces[host] = resolved_host
         netloc = f"{resolved_host}:{port}" if port is not None else resolved_host
         prefix = f"{parts.scheme}://" if parts.scheme else "//"
         return f"{prefix}{netloc}{resolved_tail}"
@@ -674,23 +714,15 @@ class ArgUnmasker:
             is_like = match.group("op").strip().lower() == "like"
             escaped = resolved
             if is_like:
-                # The whole value was one token, so every ``%`` and ``_`` in the
-                # plaintext is the plaintext's own: write them as the characters
-                # (``\%`` and ``\_``, measured). Around an embedded token the
-                # caller's own wildcards sit in the same text and cannot be told
-                # apart, so there they stay as written.
-                #
-                # So do the caller's own backslashes. A token holds none, so
-                # every backslash of ``core`` is the caller's, written for
-                # ``like``, and resolving adds only the plaintext's. With no
-                # backslash of the caller's, each one is the plaintext's and is
-                # doubled. With some, the pattern is written from the pieces
-                # resolved, each spelled in its place.
-                whole = _WHOLE_TOKEN_RE.fullmatch(core) is not None
-                if whole or "\\" not in core:
-                    escaped = like_spelling(resolved, escape_wildcards=whole)
-                else:
-                    escaped = _like_spelling_of_pieces(core, resolved, pieces)
+                # Where the pieces resolved rebuild the value, each is spelled
+                # in its place (its ``%`` and ``_`` as the characters, ``\%``
+                # and ``\_``, measured, and a backslash doubled), and the
+                # caller's text around them, wildcards and escapes included,
+                # stays as written. Where they do not rebuild it, whose a ``%``
+                # or ``_`` is cannot be told, and
+                # :func:`_like_spelling_of_pieces` keeps the whole-value
+                # fallbacks.
+                escaped = _like_spelling_of_pieces(core, resolved, pieces)
             if is_like and not quote:
                 # An unquoted pattern is quoted on the way out, as a bare
                 # comparison value is below, and keeps the ``like`` writing.
