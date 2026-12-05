@@ -10,9 +10,49 @@ from typing import Annotated, Literal
 from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from fortianalyzer_mcp.utils.responses import TRUNCATION_MARK, redact
+
 # Compute project root (3 levels up from this file: utils -> fortianalyzer_mcp -> src -> project)
 _PROJECT_ROOT = Path(__file__).parent.parent.parent.parent
 _ENV_FILE = _PROJECT_ROOT / ".env"
+_MAX_LOG_RECORD_LENGTH = 16_384
+
+
+def _escape_non_printable(text: str) -> str:
+    """Render control and other non-printable characters as visible escapes."""
+    escaped: list[str] = []
+    for character in text:
+        if character == "\r":
+            escaped.append(r"\r")
+        elif character == "\n":
+            escaped.append(r"\n")
+        elif character.isprintable():
+            escaped.append(character)
+        else:
+            codepoint = ord(character)
+            if codepoint <= 0xFF:
+                escaped.append(f"\\x{codepoint:02x}")
+            elif codepoint <= 0xFFFF:
+                escaped.append(f"\\u{codepoint:04x}")
+            else:
+                escaped.append(f"\\U{codepoint:08x}")
+    return "".join(escaped)
+
+
+def _log_safe(text: str) -> str:
+    """Redact, make single-line, and bound one formatted log record."""
+    rendered = _escape_non_printable(redact(text))
+    if len(rendered) > _MAX_LOG_RECORD_LENGTH:
+        keep = _MAX_LOG_RECORD_LENGTH - len(TRUNCATION_MARK)
+        return rendered[:keep] + TRUNCATION_MARK
+    return rendered
+
+
+class _LogSafeFormatter(logging.Formatter):
+    """Formatter that makes the complete rendered record safe for logs."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _log_safe(super().format(record))
 
 
 class Settings(BaseSettings):
@@ -305,14 +345,14 @@ class Settings(BaseSettings):
         # Console handler (always enabled)
         console_handler = logging.StreamHandler()
         console_handler.setLevel(getattr(logging, self.LOG_LEVEL))
-        console_handler.setFormatter(logging.Formatter(self.LOG_FORMAT))
+        console_handler.setFormatter(_LogSafeFormatter(self.LOG_FORMAT))
         handlers.append(console_handler)
 
         # File handler (if configured)
         if self.LOG_FILE:
             file_handler = logging.FileHandler(self.LOG_FILE)
             file_handler.setLevel(getattr(logging, self.LOG_LEVEL))
-            file_handler.setFormatter(logging.Formatter(self.LOG_FORMAT))
+            file_handler.setFormatter(_LogSafeFormatter(self.LOG_FORMAT))
             handlers.append(file_handler)
 
         return handlers

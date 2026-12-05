@@ -6,9 +6,18 @@ Defines the 3 test FortiAnalyzer environments:
 - faz-748: FAZ 7.4.8 GA (Legacy - not yet running)
 """
 
+import io
+import logging
 import os
+import sys
+from contextlib import redirect_stderr
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
+from types import TracebackType
+
+from fortianalyzer_mcp.utils.config import Settings
+from fortianalyzer_mcp.utils.responses import TRUNCATION_MARK
 
 
 class FAZEnvironment(Enum):
@@ -88,3 +97,114 @@ def get_environment(env: FAZEnvironment) -> FAZTestConfig:
 def get_default_environment() -> FAZTestConfig:
     """Get the default test environment (7.6.4 GA)."""
     return FAZ_ENVIRONMENTS[FAZEnvironment.FAZ_764]
+
+
+class TestLogFormatting:
+    """Log handlers render appliance-controlled text safely."""
+
+    @staticmethod
+    def _record(
+        message: str,
+        *args: object,
+        exc_info: tuple[type[BaseException], BaseException, TracebackType | None] | None = None,
+    ) -> logging.LogRecord:
+        return logging.LogRecord(
+            name="fortianalyzer_mcp.tools.event_tools",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg=message,
+            args=args,
+            exc_info=exc_info,
+        )
+
+    def test_untrusted_text_is_redacted_single_line_and_bounded(self, tmp_path: Path) -> None:
+        secret = "example-secret"
+        message = (
+            f"Appliance error password={secret}\r\n"
+            "forged\x85nel\u2028line-separator\u2029paragraph-separator"
+            "\x00nul\x1funit-separator\x7fdelete " + ("x" * 17_000)
+        )
+        log_file = tmp_path / "server.log"
+        settings = Settings(
+            FORTIANALYZER_HOST="192.0.2.10",
+            LOG_FORMAT="%(message)s",
+            LOG_FILE=log_file,
+            _env_file=None,
+        )
+        console_stream = io.StringIO()
+
+        with redirect_stderr(console_stream):
+            handlers = settings._get_log_handlers()
+
+        try:
+            record = self._record(message)
+            for handler in handlers:
+                handler.handle(record)
+                handler.flush()
+
+            rendered_records = [
+                console_stream.getvalue().removesuffix("\n"),
+                log_file.read_text().removesuffix("\n"),
+            ]
+            for rendered in rendered_records:
+                assert secret not in rendered
+                assert rendered.startswith(
+                    "Appliance error password=***REDACTED***"
+                    r"\r\nforged\x85nel\u2028line-separator\u2029paragraph-separator"
+                    r"\x00nul\x1funit-separator\x7fdelete "
+                )
+                assert all(character.isprintable() for character in rendered)
+                assert len(rendered) == 16_384
+                assert rendered.endswith(TRUNCATION_MARK)
+        finally:
+            for handler in handlers:
+                handler.close()
+
+    def test_traceback_is_written_as_one_line_with_visible_newlines(self) -> None:
+        settings = Settings(
+            FORTIANALYZER_HOST="192.0.2.10",
+            LOG_FORMAT="%(levelname)s - %(message)s",
+            _env_file=None,
+        )
+        stream = io.StringIO()
+
+        with redirect_stderr(stream):
+            handler = settings._get_log_handlers()[0]
+
+        try:
+            try:
+                raise RuntimeError("password=example-secret\nforged traceback line")
+            except RuntimeError:
+                exc_info = sys.exc_info()
+
+            handler.handle(self._record("Request failed", exc_info=exc_info))
+            handler.flush()
+
+            output = stream.getvalue()
+            assert output.count("\n") == 1
+            assert "example-secret" not in output
+            assert r"\nRuntimeError: password=***REDACTED***\nforged traceback line" in output
+        finally:
+            handler.close()
+
+    def test_normal_message_formatting_is_unchanged(self) -> None:
+        settings = Settings(
+            FORTIANALYZER_HOST="192.0.2.10",
+            LOG_FORMAT="%(levelname)s - %(message)s",
+            _env_file=None,
+        )
+        stream = io.StringIO()
+
+        with redirect_stderr(stream):
+            handler = settings._get_log_handlers()[0]
+
+        try:
+            handler.handle(
+                self._record("Request to %s completed with status %d", "example.com", 200)
+            )
+            handler.flush()
+
+            assert stream.getvalue() == "ERROR - Request to example.com completed with status 200\n"
+        finally:
+            handler.close()
