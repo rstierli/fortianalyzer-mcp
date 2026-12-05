@@ -242,3 +242,36 @@ def test_shipped_docs_only_list_tools_that_exist(doc: str) -> None:
     stale = sorted(_listed_tool_names(path.read_text()) - TOOL_CATALOGUE_NAMES)
 
     assert not stale, f"{doc} lists tools that are not registered: {stale}"
+
+
+#: A written-out query_logs call with a quoted group_by value, the way the
+#: demo steps write them.
+_GROUP_BY_CALL_RE = re.compile(r'query_logs\(([^()]*\bgroup_by="[^"]+"[^()]*)\)')
+
+
+@pytest.mark.parametrize("doc", SHIPPED_DOCS)
+def test_shipped_docs_only_suggest_group_by_calls_the_code_accepts(doc: str) -> None:
+    """DEMO_USE_CASES.md suggested group_by="app" and group_by="hostname".
+
+    Both are refused with unsupported_group_dimension, so a reader following
+    the step got an error. Each such call goes through resolve_group_plan
+    with the logtype it names, or query_logs's default logtype when it names
+    none.
+    """
+    import inspect
+
+    from fortianalyzer_mcp.query.groups import UnsupportedGroupDimension, resolve_group_plan
+    from fortianalyzer_mcp.tools.log_tools import query_logs
+
+    default_logtype = inspect.signature(query_logs).parameters["logtype"].default
+    text = (Path(__file__).resolve().parents[1] / doc).read_text()
+    refused = []
+    for args in _GROUP_BY_CALL_RE.findall(text):
+        dimension = re.findall(r'\bgroup_by="([^"]+)"', args)[0]
+        logtype = re.findall(r'\blogtype="([^"]+)"', args) or [default_logtype]
+        try:
+            resolve_group_plan(logtype[0], dimension)
+        except UnsupportedGroupDimension:
+            refused.append(f"query_logs({args})")
+
+    assert not refused, f"{doc} suggests group_by calls the code refuses: {refused}"
