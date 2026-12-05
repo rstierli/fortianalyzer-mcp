@@ -274,6 +274,7 @@ async def _get_fortiview_data_impl(
     # usage guide to name it. A helper only reachable from other tool modules
     # is not part of that LLM-facing surface and should not be counted there.
     field_names: list[str] | None,
+    started: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the FortiView run/poll/fetch workflow against an already-resolved window.
 
@@ -291,6 +292,11 @@ async def _get_fortiview_data_impl(
     its own callers, while ``query_logs`` lets an exception here fall through
     to its own outer handler so the failure comes back as one full
     ``query_logs`` error envelope rather than a second, differently-shaped one.
+
+    ``started``, when given, receives the ``tid`` as soon as the query is
+    started, so a caller that catches can name the query it started (#187).
+    It is the caller's own dict: the client can raise one exception object to
+    several callers, so the tid does not ride on the exception.
     """
     # Convert device string to API format. Serial-shaped values must go under
     # devid (a serial under devname silently matches nothing), and every
@@ -323,6 +329,8 @@ async def _get_fortiview_data_impl(
             "status": "error",
             "message": "Failed to get TID from FortiView query",
         }
+    if started is not None:
+        started["tid"] = tid
 
     # Poll for results
     # Bound the wait so one call can't pin the shared client for hours.
@@ -435,7 +443,8 @@ async def get_fortiview_data(
             warning. Pass the columns you want, or ["*"] to silence the warning.
 
     Returns:
-        dict with FortiView analytics data
+        dict with FortiView analytics data. An error after the query was
+        started carries its ``tid`` and ``view_name``.
 
     Example:
         >>> result = await get_fortiview_data(
@@ -447,6 +456,8 @@ async def get_fortiview_data(
         >>> for item in result["data"]:
         ...     print(f"{item['srcip']}: {item['bandwidth']} bytes")
     """
+    # Filled with the tid once this call has started a query.
+    started: dict[str, Any] = {}
     try:
         # Validate inputs
         adom = validate_adom(adom or get_default_adom())
@@ -469,15 +480,32 @@ async def get_fortiview_data(
             sort_by=sort_by,
             sort_order=sort_order,
             field_names=fields,
+            started=started,
         )
 
     except ValidationError as e:
+        # FortiAnalyzer's code -5 is raised as ValidationError too, so this
+        # can come after the query was started.
+        started_ids = {"tid": started["tid"], "view_name": view_name} if started else {}
         return error_response(
             error="validation_error",
             message=e,
             operation="get_fortiview_data",
             adom=adom,
+            **started_ids,
         )
     except Exception as e:
         logger.error(f"Failed to get FortiView data: {e}")
+        tid = started.get("tid")
+        if tid is not None:
+            return {
+                "status": "error",
+                "tid": tid,
+                "view_name": view_name,
+                "message": (
+                    f"{redact(str(e))}. The query was started as tid {tid} before this "
+                    f"error: look it up with fetch_fortiview(tid={tid}, "
+                    f"view_name='{view_name}') before starting another."
+                ),
+            }
         return {"status": "error", "message": redact(str(e))}
