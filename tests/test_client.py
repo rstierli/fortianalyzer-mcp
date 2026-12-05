@@ -949,7 +949,12 @@ class TestTokenAuthLivenessProbe:
         )
         client = _token_client()
 
-        with pytest.raises(AuthenticationError, match="No permission for the resource") as exc:
+        # This client's token is "t", which occurs in the message, so the
+        # message is withheld.
+        with pytest.raises(
+            AuthenticationError,
+            match=r"^FortiAnalyzer token verification failed: \(message withheld\)$",
+        ) as exc:
             await client.connect()
 
         assert exc.value.code == -11
