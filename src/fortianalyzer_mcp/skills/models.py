@@ -12,7 +12,7 @@ validation error instead of a silent no-op.
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 #: Version of the skill output schemas. Bumped only on breaking contract
 #: changes; additive fields do not bump it.
@@ -185,7 +185,9 @@ class AssetLookupParams(BaseModel):
 
     adom: str | None = None
     epids: list[int] | None = Field(
-        default=None, description="Endpoint IDs to scope the query server-side"
+        default=None,
+        min_length=1,
+        description="Endpoint IDs to scope the query server-side",
     )
     hostname: str | None = Field(
         default=None, description="Case-insensitive substring match on the endpoint name"
@@ -1005,8 +1007,10 @@ class HuntParams(BaseModel):
     )
     filter: str | None = Field(
         default=None,
+        min_length=1,
         description="A raw FAZ filter expression to sweep on (hypothesis hunt). "
-        "Passed to the log sweep verbatim — the caller owns its correctness.",
+        "Passed to the log sweep as written, without its surrounding "
+        "whitespace. The caller owns its correctness.",
     )
     ttp: str | None = Field(
         default=None,
@@ -1024,6 +1028,7 @@ class HuntParams(BaseModel):
     )
     sweep_logtypes: list[str] = Field(
         default_factory=lambda: ["traffic", "attack", "app-ctrl", "dns"],
+        min_length=1,
         description="Log types swept for the indicator/TTP/filter. Each is one "
         "logview search slot; the total is capped by max_sweep_searches. "
         "('attack' is FAZ's IPS log type; 'ips' is not a valid FAZ logtype.) "
@@ -1066,6 +1071,18 @@ class HuntParams(BaseModel):
         "available. Estate-scale denominators only — never a per-entity "
         "baseline; degrades to a gap when unavailable.",
     )
+
+    @field_validator("filter")
+    @classmethod
+    def _filter_not_blank(cls, value: str | None) -> str | None:
+        # min_length lets a filter of whitespace only through, and it was
+        # then sent as the sweep filter.
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("filter is blank: pass a FAZ filter expression or leave it out")
+        return value
 
     @model_validator(mode="after")
     def _exactly_one_subject(self) -> "HuntParams":
@@ -1322,6 +1339,7 @@ class DeepInvestigateParams(BaseModel):
     )
     impact_logtypes: list[str] = Field(
         default_factory=lambda: ["traffic", "dns", "app-ctrl", "dlp"],
+        min_length=1,
         description="Log types swept per entity in the forward (impact) pass. "
         "Each (entity, logtype) pair is one logview search slot; the total "
         "fan-out is capped by max_lateral_searches.",

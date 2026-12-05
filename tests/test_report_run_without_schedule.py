@@ -301,6 +301,31 @@ class TestLayoutWithoutSchedule:
         assert faz.run_params()["schedule-param"]["device"] == "fw-branch-01"
 
     @BOTH_TOOLS
+    async def test_a_device_is_sent_without_its_surrounding_whitespace(
+        self, tool: Any, appliance: Callable[..., _Appliance]
+    ) -> None:
+        """It was sent as typed, the spaces with it (#187)."""
+        faz = appliance(NO_SCHEDULE)
+
+        result = await tool(
+            layout=str(LAYOUT_ID), adom="root", device=" fw-branch-01\n", time_range="7-day"
+        )
+
+        assert result["status"] == "success"
+        assert faz.run_params()["schedule-param"]["device"] == "fw-branch-01"
+
+    @BOTH_TOOLS
+    async def test_an_empty_device_runs_on_all_devices_as_before(
+        self, tool: Any, appliance: Callable[..., _Appliance]
+    ) -> None:
+        faz = appliance(NO_SCHEDULE)
+
+        result = await tool(layout=str(LAYOUT_ID), adom="root", device="", time_range="7-day")
+
+        assert result["status"] == "success"
+        assert faz.run_params()["schedule-param"]["device"] == "all"
+
+    @BOTH_TOOLS
     @pytest.mark.parametrize("time_range", ["last-1-months", "last-12-months"])
     async def test_a_month_period_is_refused_and_no_run_is_sent(
         self, tool: Any, time_range: str, appliance: Callable[..., _Appliance]
