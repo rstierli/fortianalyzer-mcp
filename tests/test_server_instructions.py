@@ -325,6 +325,55 @@ def test_the_guide_does_not_claim_every_read_tool_takes_fields(instructions: str
     assert "Every read tool takes" not in instructions
 
 
+def test_the_log_clock_anchor_names_the_tools_that_use_it(instructions: str) -> None:
+    """The guide said every relative window ends at the newest ingested log (#204).
+
+    Only the tools that call resolve_time_window do that. The others end the
+    window at this server's clock, so with the newest log three days old,
+    query_logs and get_alerts given the same "1-hour" cover different hours.
+    Derived from the tool bodies, so a tool that starts or stops calling
+    resolve_time_window fails this test until the guide's sentence on the
+    log clock names exactly those tools.
+    """
+    import ast
+    import pathlib
+    import re
+
+    import fortianalyzer_mcp.tools as tools_pkg
+    from fortianalyzer_mcp.server import TOOL_CATALOGUE_NAMES
+
+    root = pathlib.Path(next(iter(tools_pkg.__path__)))
+    anchored = {
+        node.name
+        for path in root.glob("*.py")
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
+        and not node.name.startswith("_")
+        and any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "resolve_time_window"
+            for call in ast.walk(node)
+        )
+    }
+
+    assert anchored, "sanity: some tool must anchor on the log clock"
+    assert "Relative windows are anchored on the appliance's newest ingested log" not in (
+        instructions
+    )
+    section = instructions.split("## time_range vocabularies")[1].split("## ")[0]
+    assert "Where a relative window ends" in section
+    clause = section.split("Where a relative window ends")[1].split("newest ingested log")[0]
+    named = {name for name in TOOL_CATALOGUE_NAMES if re.search(rf"\b{name}\b", clause)}
+    # fetch_more_logs pages a query_logs handle and reuses that handle's
+    # window, so the guide names it beside query_logs although it does not
+    # call resolve_time_window itself.
+    assert "fetch_more_logs" not in anchored
+    assert named - {"fetch_more_logs"} == anchored, (
+        f"the guide names {sorted(named)} on the log clock; the code anchors {sorted(anchored)}"
+    )
+
+
 def test_response_size_and_projection_do_not_contradict_each_other(instructions: str) -> None:
     """Two sections, six lines apart, said opposite things about the default.
 
@@ -386,3 +435,79 @@ def test_the_exactness_split_is_stated(instructions: str) -> None:
     lowered = instructions.lower()
     assert "exact" in lowered
     assert "sample" in lowered
+
+
+def _readme() -> str:
+    """README.md with the blockquote markers taken off each line."""
+    import pathlib
+    import re
+
+    text = (pathlib.Path(__file__).resolve().parents[1] / "README.md").read_text()
+    return re.sub(r"^\s*>\s?", "", text, flags=re.MULTILINE)
+
+
+def test_the_group_by_filter_rule_matches_the_code(instructions: str) -> None:
+    """Four texts said group_by takes no filter at all (#204).
+
+    The code forwards `filters` when every condition is on a field the view
+    was measured to accept (VIEW_FILTER_FIELDS) and refuses the rest, a raw
+    `filter` string included. The dimensions whose view accepts something
+    other than the grouped field itself are derived from the code, and the
+    guide's paragraph that names the refusal code must name each of them
+    with its fields.
+    """
+    import pathlib
+
+    from fortianalyzer_mcp.query.groups import LOG_GROUP_SURFACES, VIEW_FILTER_FIELDS
+    from fortianalyzer_mcp.tools import fortiview_tools, log_tools
+
+    architecture = pathlib.Path(__file__).resolve().parents[1] / "docs" / "INTERNAL_ARCHITECTURE.md"
+    texts = {
+        "instructions": instructions,
+        "README.md": _readme(),
+        "INTERNAL_ARCHITECTURE.md": architecture.read_text(),
+        "query_logs": log_tools.query_logs.__doc__ or "",
+        "get_fortiview_data": fortiview_tools.get_fortiview_data.__doc__ or "",
+    }
+    for where, text in texts.items():
+        flat = " ".join(text.lower().split())
+        assert "cannot be combined with `filter`/`filters`" not in flat, where
+        assert "refuses a filter" not in flat, where
+        assert "`filter` must be absent" not in flat, where
+
+    paragraphs = [p for p in instructions.split("\n\n") if "unsupported_view_filter" in p]
+    assert len(paragraphs) == 1, "the guide must state the group_by filter rule once"
+    for dimension, surface in LOG_GROUP_SURFACES.items():
+        accepted = VIEW_FILTER_FIELDS.get(surface.view, frozenset())
+        if accepted != {dimension}:
+            assert dimension in paragraphs[0], dimension
+            missing = sorted(field for field in accepted if field not in paragraphs[0])
+            assert not missing, f"group_by={dimension} accepts {missing}"
+
+
+def test_the_readme_lists_only_the_group_by_dimensions_the_code_accepts() -> None:
+    """The README listed app, hostname and website, which are refused (#204)."""
+    import re
+
+    from fortianalyzer_mcp.query.groups import (
+        LOG_GROUP_SURFACES,
+        UnsupportedGroupDimension,
+        resolve_group_plan,
+    )
+
+    bullet = _readme().split("- `group_by=")[1].split("- `sample_by=")[0]
+    pairs = re.findall(r"`([a-z-]+)` → (.*?)[;.]", " ".join(bullet.split()))
+    served = {logtype for surface in LOG_GROUP_SURFACES.values() for logtype in surface.serves}
+    assert {logtype for logtype, _ in pairs} == served
+
+    for logtype, listed in pairs:
+        named = set(re.findall(r"`(\w+)`", listed))
+        refused = []
+        for name in sorted(named):
+            try:
+                resolve_group_plan(logtype, name)
+            except UnsupportedGroupDimension:
+                refused.append(name)
+        assert not refused, f"README lists refused group_by dimensions for {logtype}: {refused}"
+        expected = {d for d, surface in LOG_GROUP_SURFACES.items() if logtype in surface.serves}
+        assert expected <= named, f"README omits {sorted(expected - named)} for {logtype}"

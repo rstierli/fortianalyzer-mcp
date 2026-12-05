@@ -450,12 +450,16 @@ three; see CHANGELOG.md for the migration table.
 > - `group_by="srcip"` — **exact**, because the appliance counted it. Only
 >   dimensions FortiAnalyzer aggregates natively are accepted, and each is tied
 >   to the logtype whose logs its native surface reads: `traffic` → `srcip`,
->   `dstip`, `app`, `policyid`, `dstcountry`; `webfilter` → `hostname`,
->   `website`; `attack` → `attack`, `threat`. Any other pairing is an error
->   naming `sample_by`; there is no silent fallback, because a top-N over a
->   sample reads as fact. It also cannot be combined with `filter`/`filters`
->   (an unverified view might ignore the filter and return an unfiltered
->   top-N labelled exact). Returns `groups`, `group_source`, `is_exact: true`,
+>   `dstip`, `policyid`, `dstcountry`; `webfilter` → `catdesc` (alias
+>   `web_category`); `attack` → `attack`, `threat`. Any other pairing is an
+>   error naming `sample_by`; there is no silent fallback, because a top-N over
+>   a sample reads as fact. It takes `filters` only when every condition is on
+>   the field its view was measured to accept: the grouped field for `srcip`,
+>   `dstip`, `policyid` and `dstcountry`, `threat` for `attack` and `threat`,
+>   none for `catdesc`. Anything else, a raw `filter` string included, is
+>   refused with `unsupported_view_filter` (a view that ignored the filter
+>   would return an unfiltered top-N labelled exact). Returns `groups`,
+>   `group_source`, `is_exact: true`,
 >   plus `group_limit`/`groups_truncated` — `limit` caps the number of groups
 >   here, and a cut ranking says so.
 > - `sample_by=["port", "service"]` — **bounded**, a single row scan labelled
