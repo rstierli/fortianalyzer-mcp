@@ -413,8 +413,8 @@ async def get_fortiview_data(
             answer must be filtered, prefer
             query_logs(sample_by=[...], filters=[...]), which applies the
             filter and labels its result as a bounded sample. This is also why
-            query_logs(group_by=...) refuses a filter outright rather than
-            forwarding it here.
+            query_logs(group_by=...) forwards a filter here only on the field
+            each view was measured to accept, and refuses any other.
         limit: Maximum results (default: 20). This caps the *groups* the view
             ranks; a full-length list means the ranking was cut off, not that
             the counts are wrong.

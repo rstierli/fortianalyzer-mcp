@@ -550,9 +550,12 @@ rows shape.
 - `group_limit`, `groups_truncated` — `limit` caps the number of *groups* on
   this path, and a full-length ranking says so. This does not weaken
   `is_exact`: what may be missing is groups, not accuracy
-- `filter` must be absent — `error="unsupported_view_filter"` otherwise, since
-  a view that silently ignored the filter would return an unfiltered top-N
-  under `is_exact: true` (see `docs/probes/2026-07-fortiview-surface.md`)
+- `filters` only on the field the view was measured to accept
+  (`VIEW_FILTER_FIELDS` in `query/groups.py`): the grouped field for `srcip`,
+  `dstip`, `policyid` and `dstcountry`, `threat` for `attack` and `threat`,
+  none for `catdesc`. Any other field, and a raw `filter` string, get
+  `error="unsupported_view_filter"`, since a view that silently ignored the
+  filter would return an unfiltered top-N under `is_exact: true`
 - plus `adom`, `logtype`, `time_range`, `timezone`, `warnings`
 
 ### `sample_by` — bounded, one row scan
