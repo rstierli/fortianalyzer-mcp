@@ -108,7 +108,7 @@ What are the top 10 applications by bandwidth in the last hour? Also show me the
 ```
 
 **Tools Used:**
-- `get_fortiview_data(view_name="top-applications")` — or `query_logs(group_by="app")`
+- `get_fortiview_data(view_name="top-applications")`
 - `get_fortiview_data(view_name="top-cloud-applications")`
 
 **Expected Output:** Ranked applications list (YouTube, Microsoft 365, Zoom, etc.) with bandwidth and session counts.
@@ -162,7 +162,7 @@ Show me the top 20 websites accessed today. Also show me the firewall policy hit
 ```
 
 **Tools Used:**
-- `get_fortiview_data(view_name="top-websites")` — or `query_logs(logtype="webfilter", group_by="hostname")`
+- `get_fortiview_data(view_name="top-websites")`, or `query_logs(logtype="webfilter", sample_by=["hostname"], top_n=20)` for host names counted over a bounded sample of rows
 - `get_fortiview_data(view_name="policy-hits", time_range="24-hour")` — or `query_logs(group_by="policyid")`
 
 **Expected Output:** Most visited websites with bandwidth, policy rules ranked by hit count showing rule effectiveness.
