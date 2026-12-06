@@ -75,10 +75,10 @@ async def test_event_defaults_to_the_event_file() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_serial_skips_the_lookup() -> None:
+async def test_a_serial_is_searched_once_no_device_is_named_after_it() -> None:
     client = _client()
     await _search(client, device=HA_A)
-    client.get_logstats.assert_not_called()
+    client.get_logstats.assert_awaited_once()
     assert client.search_logfiles.await_args.kwargs["devid"] == HA_A
 
 
@@ -87,8 +87,167 @@ async def test_a_lowercased_serial_is_sent_as_the_appliance_stores_it() -> None:
     """Live 7.6.7 answers a lowercase devid with "not in the user scope"."""
     client = _client()
     await _search(client, device=HA_A.lower())
-    client.get_logstats.assert_not_called()
+    client.get_logstats.assert_awaited_once()
     assert client.search_logfiles.await_args.kwargs["devid"] == HA_A
+
+
+#: A device whose name has the shape of a serial: two letters a serial can
+#: start with, then ten letters and digits.
+SERIAL_SHAPED_NAME = "fwbranch0001"
+NAMED_LIKE_A_SERIAL = "FGVMMLTM00000004"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [SERIAL_SHAPED_NAME, SERIAL_SHAPED_NAME.upper()])
+async def test_a_name_of_serial_shape_is_looked_up_as_a_name(name: str) -> None:
+    """It was uppercased and sent as a devid without the lookup."""
+    client = _client()
+    devs = [*STATS["data"]["devs"], {"devid": NAMED_LIKE_A_SERIAL, "devname": name}]
+    client.get_logstats = AsyncMock(return_value={"data": {"devs": devs}})
+
+    result = await _search(client, device=name)
+
+    assert result["status"] == "success", result
+    client.get_logstats.assert_awaited_once()
+    assert client.search_logfiles.await_args.kwargs["devid"] == NAMED_LIKE_A_SERIAL
+
+
+@pytest.mark.asyncio
+async def test_a_serial_no_device_is_named_after_is_searched_as_the_serial() -> None:
+    client = _client()
+
+    result = await _search(client, device=f"  {SERIAL_SHAPED_NAME}  ")
+
+    assert result["status"] == "success", result
+    assert client.search_logfiles.await_args.kwargs["devid"] == "FWBRANCH0001"
+
+
+#: A device that logs under another device's serial as its name.
+NAMED_AFTER_HUB = "FGVMMLTM00000005"
+
+
+def _with_devs(client: MagicMock, *extra: dict[str, str]) -> None:
+    devs = [*STATS["data"]["devs"], *extra]
+    client.get_logstats = AsyncMock(return_value={"data": {"devs": devs}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", [str.upper, str.lower], ids=["upper", "lower"])
+async def test_a_serial_that_is_another_devices_name_is_refused(spelling: Any) -> None:
+    """Neither reading is picked: the name went first and searched the other device."""
+    client = _client()
+    _with_devs(client, {"devid": NAMED_AFTER_HUB, "devname": spelling(HUB)})
+
+    result = await _search(client, device=spelling(HUB))
+
+    assert result["error"] == "validation_error", result
+    assert "name of another" in result["message"]
+    assert sorted((c["devid"], c["devname"]) for c in result["candidates"]) == [
+        (HUB, "hub"),
+        (NAMED_AFTER_HUB, spelling(HUB)),
+    ]
+    client.get_logstats.assert_awaited_once()
+    client.search_logfiles.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_device_named_after_its_own_serial_is_searched() -> None:
+    """A FortiGate's default hostname is its serial: one device, no ambiguity."""
+    own = "FGVMMLTM00000006"
+    client = _client()
+    _with_devs(client, {"devid": own, "devname": own})
+
+    result = await _search(client, device=own)
+
+    assert result["status"] == "success", result
+    assert client.search_logfiles.await_args.kwargs["devid"] == own
+    assert result["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_an_ha_pair_named_after_a_members_serial_searches_that_member() -> None:
+    """The member's serial is the only value that can name it, so it is not
+    refused as ambiguous; the warning says the name is shared."""
+    member_a, member_b = "FGVMMLTM00000007", "FGVMMLTM00000008"
+    client = _client()
+    _with_devs(
+        client,
+        {"devid": member_a, "devname": member_a},
+        {"devid": member_b, "devname": member_a},
+    )
+
+    result = await _search(client, device=member_a)
+
+    assert result["status"] == "success", result
+    assert client.search_logfiles.await_args.kwargs["devid"] == member_a
+    assert any("also the name" in w for w in result["warnings"]), result["warnings"]
+
+
+#: An HA pair named "cluster-a", and a device named after its first member's serial.
+CLUSTER_MEMBER, CLUSTER_PEER, NAMED_AFTER_MEMBER = (
+    "FGVMMLTM00000011",
+    "FGVMMLTM00000012",
+    "FGVMMLTM00000099",
+)
+CLUSTER_WITH_A_NAMESAKE = (
+    {"devid": CLUSTER_MEMBER, "devname": "cluster-a"},
+    {"devid": CLUSTER_PEER, "devname": "cluster-a"},
+    {"devid": NAMED_AFTER_MEMBER, "devname": CLUSTER_MEMBER},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "holder",
+    [
+        CLUSTER_WITH_A_NAMESAKE,
+        ({"devid": CLUSTER_MEMBER}, {"devid": NAMED_AFTER_MEMBER, "devname": CLUSTER_MEMBER}),
+    ],
+    ids=["holder-name-shared", "holder-has-no-name"],
+)
+async def test_a_serial_whose_device_no_name_reaches_is_searched(
+    holder: tuple[dict[str, str], ...],
+) -> None:
+    """The refusal's advice, the device's name, leads nowhere here: the name
+    answers ambiguous_device, which advises this serial again."""
+    client = _client()
+    _with_devs(client, *holder)
+
+    result = await _search(client, device=CLUSTER_MEMBER)
+
+    assert result["status"] == "success", result
+    assert client.search_logfiles.await_args.kwargs["devid"] == CLUSTER_MEMBER
+    assert any("no name of its own" in w for w in result["warnings"]), result["warnings"]
+
+
+#: The log statistics read refused, as a user without logview rights sees it.
+STATS_REFUSED = RuntimeError("No permission for the resource")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed", [HA_A, HA_A.lower()])
+async def test_a_serial_is_searched_when_the_log_statistics_cannot_be_read(typed: str) -> None:
+    """A serial needed no lookup before #187; a refused read must not stop it."""
+    client = _client()
+    client.get_logstats = AsyncMock(side_effect=STATS_REFUSED)
+
+    result = await _search(client, device=typed)
+
+    assert result["status"] == "success", result
+    assert client.search_logfiles.await_args.kwargs["devid"] == HA_A
+    assert any("not looked up by name" in w for w in result["warnings"]), result["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_a_name_is_an_error_when_the_log_statistics_cannot_be_read() -> None:
+    client = _client()
+    client.get_logstats = AsyncMock(side_effect=STATS_REFUSED)
+
+    result = await _search(client, device="hub")
+
+    assert result["error"] == "faz_operation_failed"
+    assert "No permission" in result["message"]
+    client.search_logfiles.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -376,3 +535,37 @@ class TestMasking:
         result = await _search(_client(), device="branch-fw")
         masked = OutputMasker(engine, mask_device_identity=True).mask_result(result)
         assert "branch-fw" not in str(masked)
+
+    @pytest.mark.asyncio
+    async def test_a_serial_named_by_another_leaks_neither_device(self, engine: FPEEngine) -> None:
+        """The same string sits under devname and under candidates[].devid."""
+        client = _client()
+        _with_devs(client, {"devid": NAMED_AFTER_HUB, "devname": HUB})
+        result = await _search(client, device=HUB)
+        masked = OutputMasker(engine, mask_device_identity=True).mask_result(result)
+        assert masked["error"] == "validation_error"
+        text = str(masked)
+        assert HUB not in text and HUB.lower() not in text
+        assert NAMED_AFTER_HUB not in text
+        assert "'hub'" not in text
+
+    @pytest.mark.asyncio
+    async def test_a_member_serial_named_by_another_is_reached_from_its_token(
+        self, engine: FPEEngine
+    ) -> None:
+        """A caller holding only tokens: the member's devid token comes back
+        as the serial and is searched, and nothing leaves in clear."""
+        masker = OutputMasker(engine, mask_device_identity=True)
+        token = masker.mask_result({"devid": CLUSTER_MEMBER})["devid"]
+        device = ArgUnmasker(engine).unmask_args({"device": token})["device"]
+        client = _client()
+        _with_devs(client, *CLUSTER_WITH_A_NAMESAKE)
+
+        masked = masker.mask_result(await _search(client, device=device))
+
+        assert masked["status"] == "success", masked
+        assert client.search_logfiles.await_args.kwargs["devid"] == CLUSTER_MEMBER
+        assert masked["devid"] == token
+        text = str(masked)
+        for plain in (CLUSTER_MEMBER, CLUSTER_PEER, NAMED_AFTER_MEMBER, "cluster-a"):
+            assert plain not in text and plain.lower() not in text

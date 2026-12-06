@@ -43,6 +43,7 @@ from fortianalyzer_mcp.utils.validation import (
     ValidationError,
     build_device_filter,
     get_default_adom,
+    strip_device,
     validate_adom,
     validate_log_type,
     validate_pcapurl,
@@ -601,11 +602,13 @@ async def query_logs(
             aggregates its own log source, so answering across that boundary
             would describe a different population than the logtype asked for.
             The answer is exact because the appliance counted it.
-            Cannot be combined with `filter`/`filters`: this server has not
-            verified that the underlying view applies a logview filter rather
-            than ignoring it, and a silently ignored filter would return an
-            unfiltered top-N under is_exact=true. Use sample_by for a filtered
-            breakdown.
+            Takes `filters` only when every condition is on the field its
+            view was measured to accept: the grouped field for srcip, dstip,
+            policyid and dstcountry, threat for attack and threat, none for
+            catdesc. Anything else, a raw `filter` string included, is
+            refused with error "unsupported_view_filter": a silently ignored
+            filter would return an unfiltered top-N under is_exact=true. Use
+            sample_by for any other filtered breakdown.
             `device` is honoured; any all-devices token ("All_FortiGate",
             "All_Device", ...) is translated to the one the view understands.
         sample_by: Return per-value counts for one or more dimensions from a
@@ -1657,7 +1660,10 @@ async def cancel_log_search(
     appliance-side cancel is best-effort; clearing the handle always succeeds.
 
     Args:
-        adom: ADOM name (default: reuse the ADOM recorded for this handle)
+        adom: ADOM name (default: reuse the ADOM recorded for this handle). A
+            known handle is bound to its ADOM: passing a different one returns
+            error="adom_mismatch" and leaves the handle in place, as
+            fetch_more_logs does.
         tid: Pagination handle from a previous query_logs call
 
     Returns:
@@ -1675,10 +1681,23 @@ async def cancel_log_search(
                 error="invalid_tid", message="Invalid TID", operation="cancel_log_search"
             )
 
-        # Use the ADOM query_logs ran under when the caller omits it.
+        # Use the ADOM query_logs ran under when the caller omits it. A known
+        # handle is bound to that ADOM, as in fetch_more_logs: a cancel under
+        # another one would go there and still release the handle.
         context = _get_search_context(tid)
         if adom is None:
             adom = context["adom"] if context else get_default_adom()
+        elif context is not None and adom != context["adom"]:
+            return error_response(
+                error="adom_mismatch",
+                message=(
+                    f"This handle is bound to ADOM {context['adom']!r}; it cannot be cancelled "
+                    f"under ADOM {adom!r}. Pass that ADOM, or leave adom out."
+                ),
+                operation="cancel_log_search",
+                adom=adom,
+                tid=tid,
+            )
         adom = validate_adom(adom)
 
         client = _get_client()
@@ -1896,6 +1915,7 @@ async def get_logfiles_state(
     """
     try:
         adom = validate_adom(adom or get_default_adom())
+        device = strip_device(device)
         client = _get_client()
 
         time_range_dict = None
@@ -1949,11 +1969,8 @@ def _validate_logfile_name(filename: str) -> str:
 
 
 def _validate_logfile_device(device: str) -> str:
-    """A serial, uppercased as the appliance stores it, or a device name."""
+    """A serial or a device name, as written: ``_device_serial`` decides which."""
     device = (device or "").strip()
-    upper = device.upper()
-    if DEVICE_SERIAL_PATTERN.match(upper) or DEVICE_VM_SERIAL_PATTERN.match(upper):
-        return upper
     if not DEVICE_NAME_PATTERN.match(device):
         raise ValidationError(
             f"Invalid device '{device}'. Pass a serial or a device name (1-64 "
@@ -1963,21 +1980,51 @@ def _validate_logfile_device(device: str) -> str:
 
 
 async def _device_serial(
-    client: FortiAnalyzerClient, adom: str, device: str
+    client: FortiAnalyzerClient, adom: str, device: str, warnings: list[str]
 ) -> str | dict[str, Any]:
     """Resolve a device to its serial, or return the error response.
 
     The logfiles endpoints only take a serial. An HA cluster has one per member,
     so a name can be ambiguous; only the caller knows which member it wants.
 
+    The name is looked up first, also when it has the shape of a serial: a
+    device can be named like one (``fwbranch0001``). A value that names no
+    device and has that shape is the serial, uppercased as the appliance
+    stores it (live 7.6.7 answers a lowercase devid with "not in the user
+    scope"). When the log statistics cannot be read, a value of that shape
+    is still searched as the serial, with a warning in ``warnings``; any
+    other value fails with the read's error.
+
+    A value that is the serial of a device logging here and also the name of
+    other devices is refused as a validation error with both sides as
+    candidates: neither reading is picked. When the device with that serial
+    is one of those named so (an HA pair named after a member), the serial is
+    searched, with a warning: no other value could name that member. The same
+    holds when no name of the device with that serial names it alone, as for
+    an HA member whose peer shares its name: the refusal would send the caller
+    to that name, and the name's ambiguous_device back to the serial.
+
     The errors carry the device under ``devname`` and the serials under
     ``candidates[].devid``, not only in ``message``. Masking types those keys,
     and what it masks there it also replaces in the message; a value only the
     message carried would leave in clear under FAZ_MASK_DEVICE_IDENTITY.
     """
-    if DEVICE_SERIAL_PATTERN.match(device) or DEVICE_VM_SERIAL_PATTERN.match(device):
-        return device
-    stats = await client.get_logstats(adom=adom)
+    upper = device.upper()
+    serial_shaped = bool(
+        DEVICE_SERIAL_PATTERN.match(upper) or DEVICE_VM_SERIAL_PATTERN.match(upper)
+    )
+    try:
+        stats = await client.get_logstats(adom=adom)
+    except Exception as e:
+        if not serial_shaped:
+            raise
+        logger.warning(f"search_log_file: log statistics not read, device searched as serial: {e}")
+        warnings.append(
+            "The log statistics could not be read, so the device was not looked up by "
+            "name. It was searched as the serial it has the shape of; a device named "
+            "like that serial would not be found this way."
+        )
+        return upper
     data = stats.get("data") if isinstance(stats, dict) else None
     devices = data.get("devs") if isinstance(data, dict) else None
     serials = sorted(
@@ -1987,6 +2034,48 @@ async def _device_serial(
             if isinstance(d, dict) and d.get("devname") == device and d.get("devid")
         }
     )
+    if serial_shaped and serials and upper not in serials:
+        holders = [d for d in devices or [] if isinstance(d, dict) and str(d.get("devid")) == upper]
+        if holders:
+            holder_names = sorted({str(d["devname"]) for d in holders if d.get("devname")})
+            # The refusal sends the caller to the device's name. A name its HA
+            # peer shares answers ambiguous_device, which sends them back here.
+            if not any(
+                {
+                    str(d["devid"])
+                    for d in devices or []
+                    if isinstance(d, dict) and d.get("devname") == name and d.get("devid")
+                }
+                == {upper}
+                for name in holder_names
+            ):
+                warnings.append(
+                    "The serial is also the name of another device, and the device with "
+                    "that serial has no name of its own that names only it: it was "
+                    "searched as that serial."
+                )
+                return upper
+            return error_response(
+                error="validation_error",
+                message=(
+                    f"Device '{device}' is the serial of one device and the name of another "
+                    f"in ADOM '{adom}'. Pass the name of the device with that serial, or the "
+                    "serial of the device with that name; both are in candidates."
+                ),
+                operation="search_log_file",
+                adom=adom,
+                devname=device,
+                candidates=[
+                    *({"devid": upper, "devname": name} for name in holder_names),
+                    *({"devid": serial, "devname": device} for serial in serials),
+                ],
+            )
+    if serial_shaped and upper in serials and len(serials) > 1:
+        warnings.append(
+            "The serial is also the name other devices log under, as for an HA pair "
+            "named after a member: it was searched as that member's serial."
+        )
+        return upper
     if len(serials) == 1:
         return serials[0]
     if serials:
@@ -2001,6 +2090,8 @@ async def _device_serial(
             devname=device,
             candidates=[{"devid": serial, "devname": device} for serial in serials],
         )
+    if serial_shaped:
+        return upper
     return error_response(
         error="device_not_found",
         message=f"Device '{device}' has no logs in ADOM '{adom}'.",
@@ -2115,7 +2206,7 @@ async def search_log_file(
         warnings.extend(projection_warnings)
 
         client = _get_client()
-        serial = await _device_serial(client, adom, device)
+        serial = await _device_serial(client, adom, device, warnings)
         if isinstance(serial, dict):
             return serial
 
