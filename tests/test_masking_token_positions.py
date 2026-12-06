@@ -4,8 +4,12 @@ A domain or email token carries no tag. A filter value was taken for one only
 when it ended in the mask suffix, so the same token with a character cut from
 its end, or one added after it, went out as typed: FortiAnalyzer was asked about
 the token text and not about the value.
+
+A ``device`` argument that is a token and does not open went out as the device
+name, while the same value in a filter was refused.
 """
 
+import json
 import os
 from collections.abc import Iterator
 from typing import Any
@@ -38,6 +42,17 @@ END_DAMAGE = {
     "upper-cased, last character cut": lambda t: t.upper()[:-1],
 }
 END_DAMAGED = pytest.mark.parametrize("damage", END_DAMAGE.values(), ids=END_DAMAGE.keys())
+
+#: ``fw-core-01`` as a host token under KEY, and three ways a token does not open.
+HOST = "host-2a85-c869x3h-5l-9d536b79"
+NOT_OPENING = {
+    "minted under another key": "host-25d8-s8w_wu3-ba-f3255a34",
+    "a payload character changed": "host-2a85-c869x3h-5m-9d536b79",
+    "the tag cut off": "host-2a85-c869x3h-5l",
+}
+NOT_OPENING_VALUES = pytest.mark.parametrize("value", NOT_OPENING.values(), ids=NOT_OPENING.keys())
+DEVICE_REFUSAL = "the device argument has the shape of a masking token and did not resolve"
+FILTER_REFUSAL = "a filter value has the shape of a masking token and did not resolve"
 
 skip_if_dynamic_mode = pytest.mark.skipif(
     os.environ.get("FAZ_TOOL_MODE") == "dynamic",
@@ -103,6 +118,29 @@ def served(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
 
     yield _serve(monkeypatch, v1_open=False)
     config.get_settings.cache_clear()
+
+
+@pytest.fixture
+def served_v1_open(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
+    """The same with ``FAZ_MASKING_ACCEPT_V1_TOKENS`` on."""
+    import fortianalyzer_mcp.utils.config as config
+
+    yield _serve(monkeypatch, v1_open=True)
+    config.get_settings.cache_clear()
+
+
+def _devices_sent(client: Recorder) -> list[Any]:
+    """The ``device`` of every log search the tool started."""
+    return [kwargs.get("device") for name, kwargs in client.calls if name == "logsearch_start"]
+
+
+def _is_refusal(result: dict[str, Any], message: str, value: str) -> bool:
+    return (
+        result["status"] == "error"
+        and result["error"] == "validation_error"
+        and message in result["message"]
+        and value not in json.dumps(result)
+    )
 
 
 def _refused(unmasker: ArgUnmasker, field: str, value: str) -> list[str]:
@@ -256,3 +294,86 @@ class TestWhatStaysAsItWas:
 
     def test_a_domain_token_with_a_trailing_dot_is_refused(self, unmasker: ArgUnmasker) -> None:
         assert _refused(unmasker, "qname", DOMAIN + ".") == ["raw", "structured"]
+
+
+@skip_if_dynamic_mode
+class TestADeviceArgumentThatDoesNotOpen:
+    @NOT_OPENING_VALUES
+    async def test_query_logs_refuses_it_and_sends_nothing(
+        self, served: dict[str, Any], value: str
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, device=value)
+
+        assert _is_refusal(result, DEVICE_REFUSAL, value), result
+        assert served["client"].calls == []
+
+    @NOT_OPENING_VALUES
+    @pytest.mark.parametrize("tool", ["get_device_info", "run_fortiview"])
+    async def test_other_tools_that_take_a_device_refuse_it_too(
+        self, served: dict[str, Any], value: str, tool: str
+    ) -> None:
+        """A device lookup and a FortiView query, two other tool families."""
+        arguments = {"view_name": "top-sources"} if tool == "run_fortiview" else {}
+
+        result = await served["tools"][tool](device=value, **arguments)
+
+        assert _is_refusal(result, DEVICE_REFUSAL, value), result
+        assert served["client"].calls == []
+
+    async def test_a_real_name_of_token_shape_is_refused_too(self, served: dict[str, Any]) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, device="host-dc01-core")
+
+        assert _is_refusal(result, "a real device name of that shape", "host-dc01-core"), result
+        assert served["client"].calls == []
+
+    async def test_the_servers_own_host_token_resolves(self, served: dict[str, Any]) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, device=HOST)
+
+        assert result["status"] == "success"
+        assert _devices_sent(served["client"]) == [[{"devname": "fw-core-01"}]]
+
+    async def test_a_plain_name_is_sent_as_written(self, served: dict[str, Any]) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, device="fw-edge-02")
+
+        assert result["status"] == "success"
+        assert _devices_sent(served["client"]) == [[{"devname": "fw-edge-02"}]]
+
+    async def test_a_serial_number_is_sent_as_written(self, served: dict[str, Any]) -> None:
+        """The way to name a device whose real name has the shape of a token."""
+        query_logs = served["tools"]["query_logs"]
+
+        result = await query_logs(time_range=RANGE, device="FGT60F0000000001")
+
+        assert result["status"] == "success"
+        assert _devices_sent(served["client"]) == [[{"devid": "FGT60F0000000001"}]]
+
+    async def test_the_tag_cut_off_opens_while_the_v1_window_is_open(
+        self, served_v1_open: dict[str, Any]
+    ) -> None:
+        """Without its tag a host token is a v1 token, and the window reads it."""
+        query_logs = served_v1_open["tools"]["query_logs"]
+
+        result = await query_logs(time_range=RANGE, device=NOT_OPENING["the tag cut off"])
+
+        assert result["status"] == "success"
+        assert _devices_sent(served_v1_open["client"]) == [[{"devname": "fw-core-01"}]]
+
+    @NOT_OPENING_VALUES
+    async def test_the_same_value_in_a_devname_filter_keeps_the_filter_message(
+        self, served: dict[str, Any], value: str
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, filter=f'devname!="{value}"')
+
+        assert _is_refusal(result, FILTER_REFUSAL, value), result
+        assert served["client"].calls == []
+
+    @NOT_OPENING_VALUES
+    async def test_a_condition_on_the_log_field_device_keeps_the_filter_message(
+        self, served: dict[str, Any], value: str
+    ) -> None:
+        result = await served["tools"]["query_logs"](
+            time_range=RANGE, filters=[FilterCondition(field="device", op="ne", value=value)]
+        )
+
+        assert _is_refusal(result, FILTER_REFUSAL, value), result
+        assert served["client"].calls == []

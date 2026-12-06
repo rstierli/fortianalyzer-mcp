@@ -617,6 +617,23 @@ class ArgUnmasker:
                 "masking is on; the filter was not sent"
             )
 
+    def _refuse_unopened_device(self, value: str) -> None:
+        """Refuse a ``device`` argument that is a masking token that did not open.
+
+        Left as written, it went out as the name of the device the request is
+        for. Refused by shape, as a filter value is
+        (:meth:`_refuse_unopened_token`), with the value as a whole as the one
+        position: a real device name of that shape is refused as well, and the
+        message says so.
+        """
+        if self._is_token_shaped(value):
+            raise ValidationError(
+                "the device argument has the shape of a masking token and did not resolve: "
+                "it was minted under another key, it was altered (a character lost or "
+                "added), or it is a real device name of that shape, which this argument "
+                "cannot carry while masking is on; nothing was sent"
+            )
+
     def unmask_filter(self, expression: str) -> str:
         """Resolve tokens inside a FAZ filter expression.
 
@@ -799,7 +816,7 @@ class ArgUnmasker:
 
     # -- recursive argument walk ------------------------------------------- #
 
-    def unmask_args(self, args: dict[str, Any]) -> dict[str, Any]:
+    def unmask_args(self, args: dict[str, Any], *, nested: bool = False) -> dict[str, Any]:
         """Resolve tokens across a tool's keyword arguments, at any depth.
 
         An argument that names a thing (``NAMING_ARGS``) is returned as sent,
@@ -808,11 +825,21 @@ class ArgUnmasker:
         and not in ``_unmask_entry`` because that method also types a
         structured filter condition's value by its FIELD name, and a log field
         can share a name with one of these arguments.
+
+        The tool's own ``device`` argument, when it is a token that did not
+        open, is refused (:meth:`_refuse_unopened_device`). Decided here for
+        the same reason, so a condition on the log field ``device`` keeps the
+        refusal of a filter value. ``nested`` is set for a mapping inside an
+        argument, which this check does not cover.
         """
-        return {
+        resolved = {
             key: value if key.lower() in NAMING_ARGS else self._unmask_entry(key, value)
             for key, value in args.items()
         }
+        device = args.get("device")
+        if not nested and isinstance(device, str) and resolved["device"] == device:
+            self._refuse_unopened_device(device)
+        return resolved
 
     def _unmask_entry(self, key: str, value: Any) -> Any:
         lowered = key.lower()
@@ -858,14 +885,14 @@ class ArgUnmasker:
             return self.unmask_filter_conditions(value)
         if isinstance(value, dict):
             # e.g. the #44 dispatcher's nested "params" object
-            return self.unmask_args(value)
+            return self.unmask_args(value, nested=True)
         return value
 
     def _unmask_any(self, value: Any) -> Any:
         if self._is_filter_condition(value):
             return self.unmask_filter_conditions(value)
         if isinstance(value, dict):
-            return self.unmask_args(value)
+            return self.unmask_args(value, nested=True)
         if isinstance(value, list):
             return [self._unmask_any(item) for item in value]
         if isinstance(value, str):
