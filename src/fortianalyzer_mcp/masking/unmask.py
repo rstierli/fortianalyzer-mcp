@@ -156,6 +156,13 @@ _WHOLE_TOKEN_RE = re.compile(
     r"^(?:ip4|ip6|mac|sn|url|host|user)-[0-9a-f]{4}-[A-Za-z0-9._~-]+(?:-[0-9a-f]{8})?$",
     re.IGNORECASE,
 )
+#: Where a label of four hex digits starts, ``.<kid>.``. A lookahead, so two
+#: such labels in a row share the dot between them and both are found. In a
+#: domain or email token, ``<ct>.<kid>.<mask_suffix>``, one of them is the key
+#: id.
+_KEY_ID_LABEL_RE = re.compile(r"(?=\.[0-9a-f]{4}\.)")
+#: A character no token is written with, lowercase.
+_NOT_TOKEN_CHAR_RE = re.compile(r"[^a-z0-9._~-]")
 
 
 def _without_format_chars(text: str) -> str:
@@ -504,14 +511,48 @@ class ArgUnmasker:
         A marker, four hex digits and a payload, with the tag or without it: a
         token that lost its tag, or lost or gained a character, has no tag
         left to be known by. Or the domain and email form, which ends in the
-        mask suffix; a dot after it is the DNS root.
+        mask suffix; a dot after it is the DNS root. That form has no tag at
+        all, so it is also known when its end lost or gained characters
+        (:meth:`_ends_in_mask_suffix`).
         """
         candidate = text.strip().rstrip(".")
         return bool(
             self._engine.is_v2_shaped(candidate)
             or _WHOLE_TOKEN_RE.fullmatch(candidate)
-            or candidate.lower().endswith("." + self._engine.mask_suffix)
+            or self._ends_in_mask_suffix(candidate)
         )
+
+    def _ends_in_mask_suffix(self, candidate: str) -> bool:
+        """Whether ``candidate`` ends like a domain or email token.
+
+        ``<ct>.<kid>.<mask_suffix>``, whole, cut short or run on. Cut short:
+        what follows a label of four hex digits is the start of the suffix,
+        with the suffix's first label whole, so a name that ends in a
+        shorter label (``mail.cafe.mask``) is not taken for a token. Run on: the
+        whole suffix follows such a label, and after it only characters a
+        token is written with. Every label of four hex digits is tried as the
+        key id, since labels added after the suffix can have that shape too.
+        One pass over the value; no copy longer than the suffix.
+        """
+        suffix = self._engine.mask_suffix
+        lowered = candidate.lower()
+        if lowered.endswith("." + suffix):
+            return True
+        first_label = suffix.split(".")[0]
+        # Where the last character no token is written with ends: a run-on
+        # suffix must reach past it.
+        token_tail = max((m.end() for m in _NOT_TOKEN_CHAR_RE.finditer(lowered)), default=0)
+        for label in _KEY_ID_LABEL_RE.finditer(lowered):
+            at = label.start() + len(".0000.")
+            left = len(lowered) - at
+            if left <= 0:
+                continue
+            if left <= len(suffix):
+                if suffix.startswith(lowered[at:]) and lowered.startswith(first_label, at):
+                    return True
+            elif lowered.startswith(suffix, at) and at + len(suffix) >= token_tail:
+                return True
+        return False
 
     @staticmethod
     def _token_positions(field: str, value: str, *, like: bool) -> Iterator[str]:
