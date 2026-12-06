@@ -12,28 +12,20 @@ This test converts that drift into a failing suite.
 **This file's premise only holds when ``FAZ_TOOL_MODE`` is not ``dynamic``.**
 ``TOOL_CATALOGUE`` describes the full-mode surface (74 tools), and the three
 tests that diff it against ``_registered_tool_names()`` assume that is what
-``fortianalyzer_mcp.server.mcp`` actually has registered. Running the *whole
-test suite* with ``FAZ_TOOL_MODE=dynamic`` breaks that assumption in a way
-that is easy to misdiagnose as "3 discovery tools instead of 74": dynamic
-mode's own ``execute_advanced_tool`` lazily imports all twelve tool modules
-the first time anything actually calls it (``server.py``, by design -- see
-the brief for Task 9), and every one of those modules' ``@mcp.tool()``
-decorators binds unconditionally to the one process-global
-``fortianalyzer_mcp.server.mcp`` singleton, the same object dynamic mode's 3
-discovery tools already live on. If anything else collected in the same
-pytest session exercises that dispatch path -- ``test_dynamic_mode_filters.py``
-does, via its own ``execute_advanced_tool`` fixture -- the registered set
-measured here is neither 3 nor 74 but 77 (74 + 3, both coexisting on the same
-singleton), and whether that lazy import has already fired by the time a
-given test runs depends on collection/execution order rather than on
-anything this file controls. The three tests below are skipped under
-``FAZ_TOOL_MODE=dynamic`` for exactly that reason -- not because dynamic mode
-is broken, but because "does the full-mode catalogue equal what's
-registered" is not a meaningful question to ask while the *entire test
-session* (not just this file) is forced into dynamic mode.
+``fortianalyzer_mcp.server.mcp`` actually has registered. Under a
+session-wide ``FAZ_TOOL_MODE=dynamic`` it holds dynamic mode's 3 discovery
+tools and, beside them, every tool of the modules the test files import at
+collection, whose ``@mcp.tool()`` decorators register on that same
+process-global singleton: 77 in a full run. ``execute_advanced_tool`` takes
+off the list only what its own import adds (#204), and in a test session the
+modules are imported before it runs. The three tests below are skipped under
+``FAZ_TOOL_MODE=dynamic`` -- not because dynamic mode is broken, but because
+"does the full-mode catalogue equal what's registered" is not a meaningful
+question to ask while the *entire test session* (not just this file) is
+forced into dynamic mode.
 
-**``FAZ_SKILLS_ENABLED=true`` needs no such skip.** Unlike dynamic mode's
-76-tool mess, skills only ever adds exactly one extra, known name --
+**``FAZ_SKILLS_ENABLED=true`` needs no such skip.** Skills only ever adds
+exactly one extra, known name --
 ``faz_skill`` -- to the registered set, deterministically, whether it got
 there via the flag or via a test file importing the dispatcher directly.
 ``_registered_tool_names()`` below simply subtracts it before comparing, so
@@ -53,11 +45,10 @@ from fortianalyzer_mcp.server import TOOL_CATALOGUE_NAMES
 
 _DYNAMIC_MODE_REASON = (
     "TOOL_CATALOGUE describes full mode's 74 tools; under a session-wide "
-    "FAZ_TOOL_MODE=dynamic, execute_advanced_tool's lazy tool-module import "
-    "(triggered elsewhere in the suite, e.g. test_dynamic_mode_filters.py) "
-    "registers all 74 full-mode tools alongside dynamic mode's 3 discovery "
-    "tools on the same shared mcp singleton -- 77, not 3 and not 74 -- making "
-    "a diff against the full-mode catalogue meaningless and order-dependent."
+    "FAZ_TOOL_MODE=dynamic the shared mcp singleton holds dynamic mode's 3 "
+    "discovery tools beside the tools the test files' imports registered at "
+    "collection (77 in a full run), so a diff against the full-mode catalogue "
+    "is meaningless."
 )
 skip_if_dynamic_mode = pytest.mark.skipif(
     os.environ.get("FAZ_TOOL_MODE") == "dynamic", reason=_DYNAMIC_MODE_REASON
@@ -251,3 +242,36 @@ def test_shipped_docs_only_list_tools_that_exist(doc: str) -> None:
     stale = sorted(_listed_tool_names(path.read_text()) - TOOL_CATALOGUE_NAMES)
 
     assert not stale, f"{doc} lists tools that are not registered: {stale}"
+
+
+#: A written-out query_logs call with a quoted group_by value, the way the
+#: demo steps write them.
+_GROUP_BY_CALL_RE = re.compile(r'query_logs\(([^()]*\bgroup_by="[^"]+"[^()]*)\)')
+
+
+@pytest.mark.parametrize("doc", SHIPPED_DOCS)
+def test_shipped_docs_only_suggest_group_by_calls_the_code_accepts(doc: str) -> None:
+    """DEMO_USE_CASES.md suggested group_by="app" and group_by="hostname".
+
+    Both are refused with unsupported_group_dimension, so a reader following
+    the step got an error. Each such call goes through resolve_group_plan
+    with the logtype it names, or query_logs's default logtype when it names
+    none.
+    """
+    import inspect
+
+    from fortianalyzer_mcp.query.groups import UnsupportedGroupDimension, resolve_group_plan
+    from fortianalyzer_mcp.tools.log_tools import query_logs
+
+    default_logtype = inspect.signature(query_logs).parameters["logtype"].default
+    text = (Path(__file__).resolve().parents[1] / doc).read_text()
+    refused = []
+    for args in _GROUP_BY_CALL_RE.findall(text):
+        dimension = re.findall(r'\bgroup_by="([^"]+)"', args)[0]
+        logtype = re.findall(r'\blogtype="([^"]+)"', args) or [default_logtype]
+        try:
+            resolve_group_plan(logtype[0], dimension)
+        except UnsupportedGroupDimension:
+            refused.append(f"query_logs({args})")
+
+    assert not refused, f"{doc} suggests group_by calls the code refuses: {refused}"
