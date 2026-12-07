@@ -598,6 +598,8 @@ class TestWhereADomainOrEmailTokenStillOpens:
             'msg=="see abc.2a85.example.com now"',
             'msg=="see abc.2a85.masked now"',
             'msg=="see 2a85.masked.invalid now"',
+            'msg=="see abc.2a85f.masked.invalid now"',
+            'msg=="see abc.2a85.maskedxinvalid now"',
             'url=="https://www.example.net/a/b?x=1"',
         ],
         ids=[
@@ -607,6 +609,8 @@ class TestWhereADomainOrEmailTokenStillOpens:
             "the key id as a label, another suffix",
             "the key id, then masked without invalid",
             "the key id and the suffix with no dot before them",
+            "a label of five hex digits before the suffix",
+            "the suffix with another character in place of its dot",
             "a URL",
         ],
     )
