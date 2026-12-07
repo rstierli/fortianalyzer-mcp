@@ -12,7 +12,9 @@ Three resolution paths, in order of confidence:
    ``.<mask_suffix>`` domain/email forms are self-identifying, so they are
    resolved wherever they appear: a bare string argument, an item in a
    list, a value nested in a dict, or a substring inside a filter
-   expression.
+   expression. Nothing marks where a domain or email token starts inside a
+   text, so that form is found only where it makes up a whole; a filter
+   value in which one is left after resolution is refused.
 2. **Unmarked tokens by argument name, while the v1 window is open.** A v1
    masked IP or MAC looks like an ordinary IP or MAC (the "IP wrinkle"),
    so it can only be resolved where the *name* says what the value is: an
@@ -346,6 +348,8 @@ class ArgUnmasker:
 
     def __init__(self, engine: FPEEngine) -> None:
         self._engine = engine
+        #: How this server's domain and email tokens end, lowercase.
+        self._suffix_token_end = f".{engine.key_id}.{engine.mask_suffix}"
 
     # -- scalar resolution ------------------------------------------------ #
 
@@ -691,6 +695,31 @@ class ArgUnmasker:
                 "masking is on; the filter was not sent"
             )
 
+    def _refuse_suffix_token_left(self, resolved: str) -> None:
+        """Refuse a filter value in which a domain or email token survived resolution.
+
+        That form, ``<ct>.<kid>.<mask_suffix>``, carries no tag, so nothing
+        tells where it starts in a longer text. The resolver opens it only
+        where it makes up a whole: the whole value, the only thing between the
+        outer ``%`` of a ``like`` pattern, the host before a port, the host of
+        a URL. Anywhere else in a value it stayed as typed, and FortiAnalyzer
+        was asked about the token text.
+
+        Recognised by this server's key id followed by its mask suffix, in any
+        letter case, anywhere in ``resolved``. An opened token no longer
+        appears there, so what this finds was left as typed. Runs after the
+        other refusals, whose messages stay where they apply. The price: a
+        token whose real value contains this server's key id and mask suffix
+        is refused too.
+        """
+        if self._suffix_token_end in resolved.lower():
+            raise ValidationError(
+                "a domain or email masking token stands inside a longer filter value, and "
+                "that token form has no tag to show where it starts in a text, so it was not "
+                "resolved; give the token on its own as the value, or as the only thing "
+                "between the outer % of a like pattern; the filter was not sent"
+            )
+
     def _refuse_unopened_device(self, value: str) -> None:
         """Refuse a ``device`` argument that is a masking token that did not open.
 
@@ -722,7 +751,9 @@ class ArgUnmasker:
                 characters, or holds a control character), or if a clause
                 value is a token that does not open. A token left in
                 place would match nothing, which under a negated operator
-                returns every row, so the filter is refused instead.
+                returns every row, so the filter is refused instead. So is
+                a clause value in which a domain or email token is left
+                after resolution.
         """
 
         def clause_sub(match: re.Match[str]) -> str:
@@ -751,6 +782,7 @@ class ArgUnmasker:
                 self._refuse_unopened_token(
                     field, core, like=match.group("op").strip().lower() == "like"
                 )
+            self._refuse_suffix_token_left(resolved)
             if resolved == core:
                 return match.group(0)
             # A URL or a prefixed value is resolved in parts; the clause value
@@ -890,6 +922,8 @@ class ArgUnmasker:
             for old, new in zip(was, now, strict=False):
                 if isinstance(old, str) and (new == old or _without_format_chars(old) != old):
                     self._refuse_unopened_token(canonical_log_field(field), old)
+                if isinstance(new, str):
+                    self._refuse_suffix_token_left(new)
 
         if is_model:
             return type(condition).model_validate(data)
