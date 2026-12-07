@@ -348,8 +348,9 @@ class ArgUnmasker:
 
     def __init__(self, engine: FPEEngine) -> None:
         self._engine = engine
-        #: How this server's domain and email tokens end, lowercase.
-        self._suffix_token_end = f".{engine.key_id}.{engine.mask_suffix}"
+        #: How a domain or email token ends under any key, lowercase: a label
+        #: of four hex digits, then the mask suffix.
+        self._suffix_token_end_re = re.compile(r"\.[0-9a-f]{4}\." + re.escape(engine.mask_suffix))
 
     # -- scalar resolution ------------------------------------------------ #
 
@@ -705,14 +706,15 @@ class ArgUnmasker:
         a URL. Anywhere else in a value it stayed as typed, and FortiAnalyzer
         was asked about the token text.
 
-        Recognised by this server's key id followed by its mask suffix, in any
-        letter case, anywhere in ``resolved``. An opened token no longer
-        appears there, so what this finds was left as typed. Runs after the
-        other refusals, whose messages stay where they apply. The price: a
-        token whose real value contains this server's key id and mask suffix
-        is refused too.
+        Recognised by the mask suffix after a label of four hex digits, in
+        any letter case, anywhere in ``resolved``, whatever key minted the
+        token, as a value that ends in that shape and does not open is
+        refused already. An opened token no longer appears there, so what
+        this finds was left as typed. Runs after the other refusals, whose
+        messages stay where they apply. The price: a real value of that shape
+        is refused too, and so is a token whose real value holds it.
         """
-        if self._suffix_token_end in resolved.lower():
+        if self._suffix_token_end_re.search(resolved.lower()):
             raise ValidationError(
                 "a domain or email masking token stands inside a longer filter value, and "
                 "that token form has no tag to show where it starts in a text, so it was not "

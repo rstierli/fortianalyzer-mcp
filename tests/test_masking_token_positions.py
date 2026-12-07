@@ -31,6 +31,8 @@ RANGE = "2024-01-01 00:00:00|2024-01-02 00:00:00"
 #: ``bad.example.com`` and ``alice@example.org`` as KEY masks them.
 DOMAIN = "ud0plamd40y6sln.2a85.masked.invalid"
 EMAIL = "xbnx.@fnsi569_5.0.2a85.masked.invalid"
+#: ``bad.example.com`` as another key masks it; it does not open here.
+OTHER_KEY_DOMAIN = "cvrc3.scrpog9o4.25d8.masked.invalid"
 #: A token of each suffix kind, with the log field that carries it.
 SUFFIX_TOKENS = pytest.mark.parametrize(
     ("field", "token"), [("qname", DOMAIN), ("sender", EMAIL)], ids=["domain", "email"]
@@ -420,6 +422,10 @@ INSIDE_VALUE_FILTERS = {
     "upper-cased, in the middle": f'msg!="query {DOMAIN.upper()} blocked"',
     "a segment of a URL path": f'url=="https://www.example.net/{DOMAIN}/a"',
     "a segment of a URL path, like": f'url like "%www.example.net/{DOMAIN}/a%"',
+    "another key's token, like": f'msg like "%query {OTHER_KEY_DOMAIN} blocked%"',
+    "another key's token, ==": f'msg=="query {OTHER_KEY_DOMAIN} blocked"',
+    "another key's token, !=": f'msg!="query {OTHER_KEY_DOMAIN} blocked"',
+    "text of that shape with another four-hex label": 'msg=="see abc.beef.masked.invalid now"',
 }
 #: The same as structured conditions.
 INSIDE_VALUE_CONDITIONS = {
@@ -428,6 +434,9 @@ INSIDE_VALUE_CONDITIONS = {
     "ne": ("msg", "ne", f"query {DOMAIN} blocked"),
     "email, ne, at the start": ("msg", "ne", f"{EMAIL} rejected"),
     "eq, a segment of a URL path": ("url", "eq", f"https://www.example.net/{DOMAIN}/a"),
+    "another key's token, contains": ("msg", "contains", f"query {OTHER_KEY_DOMAIN} blocked"),
+    "another key's token, ne": ("msg", "ne", f"query {OTHER_KEY_DOMAIN} blocked"),
+    "another key's token, in": ("msg", "in", [f"query {OTHER_KEY_DOMAIN} blocked", "other text"]),
 }
 #: Each other tool that takes a filter, with that value in it.
 FILTER_TOOL_ARGUMENTS: dict[str, dict[str, Any]] = {
