@@ -84,6 +84,11 @@ class IncidentsResult(BaseModel):
 
     incidents: list[IncidentRecord]
     incident_count: int
+    incident_count_is_lower_bound: bool = Field(
+        default=False,
+        description="True when the incident page filled at limit: incident_count "
+        "then counts the incidents returned, and more may lie in the window",
+    )
     alerts_scanned: int = Field(
         description="Alerts examined by the linkage-key fallback scan (0 when correlation "
         "is disabled or attachments already correlated every incident)"
@@ -376,6 +381,25 @@ class TriageResult(BaseModel):
         default_factory=list,
         description="Related objects (incidents for an alert; alerts for an incident), verbatim",
     )
+    related_unverified: bool = Field(
+        default=False,
+        description="True when the alert carries no incident linkage and every "
+        "attachment lookup failed: related then lists the incidents of the context "
+        "window, not the ones the alert is attached to",
+    )
+    incidents_truncated: bool = Field(
+        default=False,
+        description="True when the page of context incidents an alert was checked "
+        "against was full (50): only the first 50 incidents returned for the window "
+        "were checked, so an empty related is not a clean negative",
+    )
+    attachments_truncated: bool = Field(
+        default=False,
+        description="True when the attachment page (200) of one or more context "
+        "incidents filled without the alert on it: the rest of their attachments were "
+        "not checked, so their membership is unknown. related lists only the incidents "
+        "the alert was found on, so an empty related is not a clean negative",
+    )
     context_stats: dict[str, Any] | None = Field(
         default=None, description="Alert/incident stats for the context window, verbatim"
     )
@@ -439,7 +463,16 @@ class IncidentSummary(BaseModel):
         default_factory=list,
         description="Chronological view derived from available timestamps (best-effort)",
     )
-    counts: dict[str, int] = Field(description="alerts / evidence_logs totals")
+    counts: dict[str, int] = Field(
+        description="alerts listed, alerts_found (linked alerts found, before the "
+        "max_alerts cut) and evidence_logs of the listed alerts"
+    )
+    alerts_found_is_lower_bound: bool = Field(
+        default=False,
+        description="True when the page the linked alerts were read from filled at its "
+        "limit (200 attachments, or 500 alerts on the linkage-key fallback): "
+        "alerts_found then counts the alerts on that page, and more may be linked",
+    )
     time_range: str
     warnings: list[str] = Field(default_factory=list)
 
@@ -818,7 +851,9 @@ class RiskAssessmentResult(BaseModel):
     - vulnerability = min(100, critical*25 + high*10 + medium*3 + low*1)
       over CVE severity counts for the entity's endpoint(s)
     - threat = min(100, critical*25 + high*10 + medium*3) over threat
-      detections tied to the entity in the window
+      detections tied to the entity in the window, by the level a
+      top-threats row carries: ``severity``, else ``level_s``, else
+      ``threatlevel`` 1 to 4
     - auth_failure = min(100, failures*5) over the failed logins in the event
       log tied to the entity in the window. ``failed_login_clause`` is the
       clause that decides what a failed login is
@@ -1228,7 +1263,11 @@ class EntityBehavior(BaseModel):
         "window were examined, so detection_count is a lower bound and zero "
         "detections is not a clean negative",
     )
-    anomalous: bool = Field(description="Derived anomaly verdict (percentile + vuln + detections)")
+    anomalous: bool | None = Field(
+        description="Derived anomaly verdict (percentile + vuln + detections). None "
+        "when no flag fired and the behavioural detections could not be read: the "
+        "verdict is then undetermined, not normal"
+    )
     anomaly_basis: list[str] = Field(
         description="Every observation the anomaly verdict was derived from"
     )

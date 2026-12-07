@@ -106,7 +106,7 @@ class TestEndpointScoring:
         assert eps.call_args.kwargs["detail_level"] == "simple"
         assert vulns.call_args.kwargs["epids"] == [1025]
         assert fortiview.call_args.kwargs["view_name"] == "top-threats"
-        assert fortiview.call_args.kwargs["filter"] == "srcip==192.0.2.10"
+        assert fortiview.call_args.kwargs["filter"] == "srcip==192.0.2.10/32"
         assert logs.call_args.kwargs["logtype"] == "event"
         assert (
             logs.call_args.kwargs["filter"]

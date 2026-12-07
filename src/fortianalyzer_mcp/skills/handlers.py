@@ -104,6 +104,14 @@ _ATTACH_CONCURRENCY = 5
 # (exact match; a missing id returns a clean empty success).
 _SUBJECT_LOOKUP_WINDOW = "30-day"
 
+# The page of context incidents triage checks an alert's membership against.
+_CONTEXT_INCIDENT_LIMIT = 50
+
+# The page of attachments read per incident, and the page of alerts
+# incident_summary scans for linkage keys when attachments give none.
+_ATTACHMENT_PAGE_LIMIT = 200
+_SUMMARY_ALERT_SCAN_LIMIT = 500
+
 
 async def _gather_bounded[T](
     coros: list[Coroutine[Any, Any, T]], limit: int = _ATTACH_CONCURRENCY
@@ -248,8 +256,11 @@ def _first_record(payload: Any) -> dict[str, Any] | None:
 
 
 async def _fetch_attached_alerts(
-    adom: str | None, incid: str, limit: int = 200, warnings: list[str] | None = None
-) -> tuple[list[dict[str, Any]], str | None]:
+    adom: str | None,
+    incid: str,
+    limit: int = _ATTACHMENT_PAGE_LIMIT,
+    warnings: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], str | None, bool]:
     """Alerts attached to an incident, via incident attachments.
 
     FAZ associates alerts with incidents through incident *attachments*
@@ -260,9 +271,11 @@ async def _fetch_attached_alerts(
 
     This is a thin read-only ``client.get()`` wrapper as sanctioned by
     RFC #44's constraints; it lives here pending the RFC's open question
-    on reader placement. Returns ``(alerts, None)`` or ``([], reason)``.
-    When ``warnings`` is given, a full attachment page appends a truncation
-    warning to it.
+    on reader placement. Returns ``(alerts, None, page_filled)`` or
+    ``([], reason, False)``. ``page_filled`` is True when the rows read,
+    alert events or not, filled the page at ``limit``, so more may be
+    attached. When ``warnings`` is given, a full page also appends a
+    truncation warning to it.
     """
     from fortianalyzer_mcp.api.client import API_VERSION
     from fortianalyzer_mcp.server import get_faz_client
@@ -272,7 +285,7 @@ async def _fetch_attached_alerts(
         adom_validated = validate_adom(adom or get_default_adom())
         client = get_faz_client()
         if client is None:
-            return [], "FortiAnalyzer client not initialized"
+            return [], "FortiAnalyzer client not initialized", False
         res = await client.get(
             f"/incidentmgmt/adom/{adom_validated}/attachments",
             apiver=API_VERSION,
@@ -281,7 +294,7 @@ async def _fetch_attached_alerts(
             limit=limit,
         )
     except Exception as exc:
-        return [], redact(f"attachments lookup: {exc}")
+        return [], redact(f"attachments lookup: {exc}"), False
 
     records = _records(res)
     alerts: list[dict[str, Any]] = []
@@ -301,14 +314,15 @@ async def _fetch_attached_alerts(
             snapshot = raw
         snapshot.setdefault("alertid", rec.get("attachsrcid"))
         alerts.append(snapshot)
-    if warnings is not None and len(records) >= limit:
+    page_filled = len(records) >= limit
+    if warnings is not None and page_filled:
         # A full page means FAZ may hold more attachments than we asked for;
         # say so rather than presenting a truncated set as complete.
         warnings.append(
             f"incident {incid}: attachment page filled at limit {limit}; "
             "correlated alerts may be incomplete"
         )
-    return alerts, None
+    return alerts, None, page_filled
 
 
 # --------------------------------------------------------------------- #
@@ -339,6 +353,13 @@ async def run_incidents(params: IncidentsParams) -> IncidentsResult:
     if incidents_res is None:
         raise SkillExecutionError(f"could not retrieve incidents ({err})")
     incidents: list[dict[str, Any]] = incidents_res.get("data") or []
+    # One page, and the endpoint says nothing about the rest (#204).
+    page_filled = len(incidents) >= params.limit
+    if page_filled:
+        warnings.append(
+            f"incident page filled at limit {params.limit}; incident_count counts the "
+            f"first {params.limit} incidents returned for the window and is a lower bound"
+        )
 
     # Authoritative source: incident attachments (attachtype=alertevent),
     # fetched with a bounded concurrent fan-out (one GET per incident).
@@ -354,7 +375,9 @@ async def run_incidents(params: IncidentsParams) -> IncidentsResult:
             ]
         )
         indices_with_incid = [i for i, inc in enumerate(incidents) if inc.get("incid")]
-        for index, (attached, attach_err) in zip(indices_with_incid, attach_results, strict=True):
+        for index, (attached, attach_err, _) in zip(
+            indices_with_incid, attach_results, strict=True
+        ):
             if attach_err is not None:
                 attachments_failed = attach_err
             elif attached:
@@ -418,6 +441,7 @@ async def run_incidents(params: IncidentsParams) -> IncidentsResult:
     return IncidentsResult(
         incidents=records,
         incident_count=len(records),
+        incident_count_is_lower_bound=page_filled,
         alerts_scanned=len(alerts) if scan_ran else 0,
         time_range=params.time_range,
         warnings=warnings,
@@ -555,6 +579,9 @@ async def run_triage(params: TriageParams) -> TriageResult:
     warnings: list[str] = []
     triggering_logs: list[dict[str, Any]] = []
     related: list[dict[str, Any]] = []
+    related_unverified = False
+    incidents_truncated = False
+    attachments_truncated = False
 
     if params.alert_id:
         subject_type = "alert"
@@ -645,6 +672,8 @@ async def run_triage(params: TriageParams) -> TriageResult:
             warnings.append(f"triggering logs unavailable: {err}")
         else:
             triggering_logs = _records(logs_res.get("data"))
+            # A reply below 100 percent may not hold all of them (#204).
+            warnings.extend(f"triggering logs: {w}" for w in logs_res.get("warnings") or [])
 
         # Related incidents: best-effort via linkage ids on the alert.
         linked_incidents = _ids_of(subject, _ALERT_INCIDENT_KEYS)
@@ -670,33 +699,42 @@ async def run_triage(params: TriageParams) -> TriageResult:
                 get_incidents,
                 adom=params.adom,
                 time_range=params.context_time_range,
-                limit=50,
+                limit=_CONTEXT_INCIDENT_LIMIT,
                 fields=["*"],
             )
             if inc_res is None:
                 warnings.append(f"incident context unavailable: {err}")
             else:
-                candidates = [
-                    c for c in inc_res.get("data") or [] if isinstance(c, dict) and c.get("incid")
-                ]
+                page = inc_res.get("data") or []
+                # A full page is not the window: an incident behind it was
+                # not checked (#204, the class #184 fixed for hunt).
+                incidents_truncated = len(page) >= _CONTEXT_INCIDENT_LIMIT
+                candidates = [c for c in page if isinstance(c, dict) and c.get("incid")]
                 if candidates:
                     checks = await _gather_bounded(
                         [_fetch_attached_alerts(params.adom, str(c["incid"])) for c in candidates]
                     )
-                    failed = sum(1 for _, check_err in checks if check_err is not None)
+                    failed = sum(1 for _, check_err, _ in checks if check_err is not None)
                     if failed == len(candidates):
                         # Attachments wholly unavailable: keep the old
-                        # (noisy but honest) fallback.
+                        # (noisy but honest) fallback, marked so that no
+                        # composing skill takes it for the alert's incidents.
                         related = candidates
+                        related_unverified = True
+                        listed = (
+                            f"the first {_CONTEXT_INCIDENT_LIMIT} incidents returned for "
+                            "the window instead; the incident page filled"
+                            if incidents_truncated
+                            else "all incidents in the context window instead"
+                        )
                         warnings.append(
                             "alert carries no incident linkage field and attachment "
-                            "lookups failed; 'related' lists all incidents in the "
-                            "context window instead"
+                            f"lookups failed; 'related' lists {listed}"
                         )
                     else:
                         related = [
                             candidate
-                            for candidate, (attached, check_err) in zip(
+                            for candidate, (attached, check_err, _) in zip(
                                 candidates, checks, strict=True
                             )
                             if check_err is None
@@ -708,7 +746,37 @@ async def run_triage(params: TriageParams) -> TriageResult:
                                 f"{len(candidates)} context incidents; membership "
                                 "for those is unknown"
                             )
-                        if not related:
+                        # One page of attachments per incident: where it filled
+                        # without the alert, the alert may lie behind it (#204).
+                        unchecked = sum(
+                            1
+                            for attached, check_err, page_filled in checks
+                            if check_err is None
+                            and page_filled
+                            and not any(str(a.get("alertid")) == subject_id for a in attached)
+                        )
+                        attachments_truncated = unchecked > 0
+                        if unchecked:
+                            warnings.append(
+                                f"alert {subject_id} is not among the first "
+                                f"{_ATTACHMENT_PAGE_LIMIT} attachments of {unchecked} of "
+                                f"the {len(candidates)} context incidents; their "
+                                "attachment pages filled and the rest were not checked, "
+                                "so membership for those is unknown"
+                            )
+                        if not related and unchecked and incidents_truncated:
+                            warnings.append(
+                                f"the incident page filled at limit {_CONTEXT_INCIDENT_LIMIT} "
+                                "and the incidents behind it were not checked"
+                            )
+                        elif not related and not unchecked and incidents_truncated:
+                            warnings.append(
+                                f"alert {subject_id} is not attached to any of the first "
+                                f"{_CONTEXT_INCIDENT_LIMIT} incidents returned for the "
+                                "window; the incident page filled and the rest were not "
+                                "checked"
+                            )
+                        elif not related and not unchecked:
                             warnings.append(
                                 f"alert {subject_id} is not attached to any of the "
                                 f"{len(candidates)} incidents in the context window"
@@ -722,7 +790,7 @@ async def run_triage(params: TriageParams) -> TriageResult:
         subject = _first_record(inc_res.get("data")) or {}
 
         incid = str(subject.get("incid") or params.incident_id)
-        related, attach_err = await _fetch_attached_alerts(params.adom, incid, warnings=warnings)
+        related, attach_err, _ = await _fetch_attached_alerts(params.adom, incid, warnings=warnings)
         if attach_err is not None or not related:
             if attach_err is not None:
                 warnings.append(
@@ -767,6 +835,9 @@ async def run_triage(params: TriageParams) -> TriageResult:
         subject_details=subject_details,
         triggering_logs=triggering_logs,
         related=related,
+        related_unverified=related_unverified,
+        incidents_truncated=incidents_truncated,
+        attachments_truncated=attachments_truncated,
         context_stats=context_stats,
         assessment=_assess(subject, subject_type),
         enrichment=_WAVE2_ENRICHMENT_GAP,
@@ -855,7 +926,12 @@ async def run_incident_summary(params: IncidentSummaryParams) -> IncidentSummary
     # Related alerts: incident attachments first, linkage keys as fallback.
     evidence: list[AlertEvidence] = []
     incid = str(incident.get("incid") or params.incident_id)
-    linked, attach_err = await _fetch_attached_alerts(params.adom, incid, warnings=warnings)
+    linked, attach_err, attach_page_filled = await _fetch_attached_alerts(
+        params.adom, incid, warnings=warnings
+    )
+    # A full page of either read may hold back linked alerts, and neither
+    # endpoint says so (#204). A full attachment page has its own warning.
+    alerts_found_is_lower_bound = attach_page_filled
     if attach_err is not None or not linked:
         if attach_err is not None:
             warnings.append(
@@ -863,24 +939,41 @@ async def run_incident_summary(params: IncidentSummaryParams) -> IncidentSummary
                 "fell back to linkage-key matching"
             )
         alerts_res, err = await _call(
-            get_alerts, adom=params.adom, time_range=params.time_range, limit=500, fields=["*"]
+            get_alerts,
+            adom=params.adom,
+            time_range=params.time_range,
+            limit=_SUMMARY_ALERT_SCAN_LIMIT,
+            fields=["*"],
         )
         if alerts_res is None:
             warnings.append(f"related alerts unavailable: {err}")
         else:
+            scanned = alerts_res.get("data") or []
+            if len(scanned) >= _SUMMARY_ALERT_SCAN_LIMIT:
+                alerts_found_is_lower_bound = True
+                warnings.append(
+                    f"alert page filled at limit {_SUMMARY_ALERT_SCAN_LIMIT}; alerts_found "
+                    "counts the linked alerts among the first "
+                    f"{_SUMMARY_ALERT_SCAN_LIMIT} alerts returned for the window and is a "
+                    "lower bound"
+                )
             incident_ids = _ids_of(incident, ("incid",)) or {incid}
             declared = _ids_of(incident, _INCIDENT_ALERT_KEYS)
-            for alert in alerts_res.get("data") or []:
+            for alert in scanned:
                 alert_id = next(iter(_ids_of(alert, ("alertid",))), None)
                 if (declared and alert_id in declared) or (
                     incident_ids & _ids_of(alert, _ALERT_INCIDENT_KEYS)
                 ):
                     linked.append(alert)
+    alerts_found = len(linked)
     if linked:
         if len(linked) > params.max_alerts:
+            # The rest are not in the result at all (#204).
             warnings.append(
                 f"{len(linked)} linked alerts found; only the first "
-                f"{params.max_alerts} include evidence logs"
+                f"{params.max_alerts} are listed, with their evidence logs; the other "
+                f"{len(linked) - params.max_alerts} are left out of this result "
+                f"(max_alerts={params.max_alerts})"
             )
             linked = linked[: params.max_alerts]
 
@@ -932,8 +1025,10 @@ async def run_incident_summary(params: IncidentSummaryParams) -> IncidentSummary
         timeline=_timeline(incident, evidence),
         counts={
             "alerts": len(evidence),
+            "alerts_found": alerts_found,
             "evidence_logs": sum(len(e.logs) for e in evidence),
         },
+        alerts_found_is_lower_bound=alerts_found_is_lower_bound,
         time_range=params.time_range,
         warnings=warnings,
     )
@@ -1279,6 +1374,43 @@ def _risk_band(score: int) -> str:
     if score >= 25:
         return "medium"
     return "low"
+
+
+#: FortiView top-threats rows carry ``threatlevel`` (1 to 4) and ``level_s``
+#: (Low, Medium, High, Critical) and no ``severity``: measured on 7.6.8 and
+#: 8.0.2 (#204). The live 7.6.7 capture in the tests pairs "3" with "High".
+_THREAT_LEVELS = {"1": "low", "2": "medium", "3": "high", "4": "critical"}
+
+
+def _threat_level_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Threat count per lowercased level: ``severity``, else ``level_s``, else ``threatlevel``."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        level = row.get("severity") or row.get("level_s")
+        if not level:
+            level = _THREAT_LEVELS.get(str(row.get("threatlevel")).strip())
+        label = str(level or "unknown").lower()
+        counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
+def _threat_view_pivot(epip: object) -> str | None:
+    """``srcip==<address>/<prefix>`` for the top-threats view, or None.
+
+    The view rejects a bare IPv4 address on 7.6.8 ("Cannot parse IPv6"),
+    matches nothing for a quoted one, and reads ``<address>/32`` on 7.6.8 and
+    8.0.2 (#204). The value is parsed as an address and written unquoted, so
+    nothing but an address reaches the clause. None when ``epip`` is not one.
+    """
+    import ipaddress
+
+    try:
+        address = ipaddress.ip_address(str(epip).strip())
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id:
+        return None
+    return f"srcip=={address}/{address.max_prefixlen}"
 
 
 def _severity_points(counts: dict[str, int], points: dict[str, int]) -> int:
@@ -1949,6 +2081,7 @@ async def run_risk_assessment(params: RiskAssessmentParams) -> RiskAssessmentRes
     vuln_epids: list[int] = []
     entity_filter: str | None = None
     entity_filter_gap: str | None = None
+    threat_filter: str | None = None
     if params.epid is not None:
         eps_res, err = await _call(
             get_endpoints,
@@ -1972,6 +2105,7 @@ async def run_risk_assessment(params: RiskAssessmentParams) -> RiskAssessmentRes
             entity_filter, gap = _record_pivot("srcip", epip, "epip")
             if gap:
                 entity_filter_gap = f"endpoint {params.epid}: {gap}"
+            threat_filter = _threat_view_pivot(epip)
         else:
             entity_filter_gap = f"endpoint {params.epid} carries no 'epip'"
     else:
@@ -2056,7 +2190,7 @@ async def run_risk_assessment(params: RiskAssessmentParams) -> RiskAssessmentRes
             sort_by=VIEW_SORT_DEFAULTS["top-threats"],
             adom=params.adom,
             time_range=params.time_range,
-            filter=entity_filter,
+            filter=threat_filter or entity_filter,
             limit=100,
             fields=["*"],
         )
@@ -2064,7 +2198,14 @@ async def run_risk_assessment(params: RiskAssessmentParams) -> RiskAssessmentRes
             warnings.append(f"threat dimension unavailable ({err}); left out of the composite")
         else:
             threat_available = True
-            threat_counts = _severity_counts(_records(threats_res.get("data")))
+            threat_rows = _records(threats_res.get("data"))
+            threat_counts = _threat_level_counts(threat_rows)
+            if threat_counts.get("unknown"):
+                warnings.append(
+                    f"threat dimension: {threat_counts['unknown']} of {len(threat_rows)} "
+                    "top-threats rows carry no threat level (severity, level_s or "
+                    "threatlevel); they count as 'unknown' and add nothing to the score"
+                )
     threat_sub = _severity_points(threat_counts, _THREAT_POINTS)
 
     failures = 0
@@ -2240,7 +2381,37 @@ async def run_investigate(params: InvestigateParams) -> Investigation:
     # alert is attached to (resolved authoritatively by triage).
     summary: IncidentSummary | FeatureGap
     summary_incid = params.incident_id
-    if summary_incid is None:
+    gap_reason = f"alert {params.alert_id} is not attached to any incident; nothing to summarize"
+    if triage.incidents_truncated:
+        gap_reason = (
+            f"alert {params.alert_id} is not attached to any of the first "
+            f"{_CONTEXT_INCIDENT_LIMIT} incidents returned for the window; the incident "
+            "page filled and the rest were not checked; nothing to summarize"
+        )
+    if triage.attachments_truncated:
+        # An incident whose attachment page filled may hold the alert (#204).
+        also = (
+            "; the incident page filled too, and the incidents behind it were not checked"
+            if triage.incidents_truncated
+            else ""
+        )
+        gap_reason = (
+            f"alert {params.alert_id} is not among the first {_ATTACHMENT_PAGE_LIMIT} "
+            "attachments of the context incidents whose attachment page filled, and the "
+            f"rest were not checked{also}; nothing to summarize"
+        )
+    if summary_incid is None and triage.related_unverified:
+        # 'related' is the context window's incidents, not the alert's (#204).
+        listed = (
+            f"the first {_CONTEXT_INCIDENT_LIMIT} incidents returned for the window"
+            if triage.incidents_truncated
+            else "the incidents of the context window"
+        )
+        gap_reason = (
+            f"alert {params.alert_id} has no verified incident: the attachment lookups "
+            f"failed, so 'related' lists {listed}, not the alert's; none is summarized"
+        )
+    elif summary_incid is None:
         related_incids = [
             str(rel["incid"])
             for rel in triage.related
@@ -2253,9 +2424,7 @@ async def run_investigate(params: InvestigateParams) -> Investigation:
                 f"summarizing incident {summary_incid}"
             )
     if summary_incid is None:
-        summary = FeatureGap(
-            reason=f"alert {params.alert_id} is not attached to any incident; nothing to summarize"
-        )
+        summary = FeatureGap(reason=gap_reason)
     else:
         try:
             summary = await run_incident_summary(
@@ -2702,7 +2871,7 @@ def _score_endpoint_anomaly(
     detections: list[dict[str, Any]] | FeatureGap,
     anomaly_percentile: float,
     alerts_truncated: bool,
-) -> tuple[bool, list[str]]:
+) -> tuple[bool | None, list[str]]:
     """Derive an endpoint's anomaly verdict + auditable basis.
 
     Percentile-first (never a fixed risk cut): an endpoint at or above the
@@ -2746,12 +2915,25 @@ def _score_endpoint_anomaly(
     else:
         basis.append("behavioural detections unavailable; that flag not applied")
 
-    return (any(flags), basis)
+    return (_anomaly_verdict(flags, detections), basis)
+
+
+def _anomaly_verdict(
+    flags: list[bool], detections: list[dict[str, Any]] | FeatureGap
+) -> bool | None:
+    """True when a flag fired; None when none did and the detections were not read.
+
+    A failed alert read is no negative, so without a flag that fired the
+    verdict is undetermined rather than normal (#204).
+    """
+    if any(flags):
+        return True
+    return False if isinstance(detections, list) else None
 
 
 def _score_enduser_anomaly(
     importance: Any, detections: list[dict[str, Any]] | FeatureGap, alerts_truncated: bool
-) -> tuple[bool, list[str]]:
+) -> tuple[bool | None, list[str]]:
     """Derive an end-user's anomaly verdict + basis (no risk_score exists).
 
     End-users carry no ``risk_score``, so the signal is ``importance`` +
@@ -2778,7 +2960,7 @@ def _score_enduser_anomaly(
     else:
         basis.append("behavioural detections unavailable; that flag not applied")
 
-    return (any(flags), basis)
+    return (_anomaly_verdict(flags, detections), basis)
 
 
 def _substring_clause(field: str, value: str, name: str) -> str:
@@ -3064,14 +3246,16 @@ def _hunt_headline(
         else:
             parts.append(f"sweep: {sweep.total_matches} matches across {searches} searches")
     if isinstance(behavior, EntityBehavior):
-        verdict = "ANOMALOUS" if behavior.anomalous else "normal"
+        verdict = {True: "ANOMALOUS", False: "normal", None: "undetermined"}[behavior.anomalous]
         pct = (
             f"{behavior.risk_percentile}th pct"
             if behavior.risk_percentile is not None
             else "no percentile"
         )
         detections = f"{behavior.detection_count} detections"
-        if behavior.alerts_truncated:
+        if isinstance(behavior.behavioral_detections, FeatureGap):
+            detections = "detections unavailable"
+        elif behavior.alerts_truncated:
             detections += f" in the first {_BEHAVIOR_ALERT_LIMIT} alerts"
         parts.append(f"behavior: {verdict} ({pct}, {detections})")
     return "; ".join(parts)
@@ -3256,7 +3440,9 @@ def _root_cause_chain(triage: TriageResult) -> RootCause | FeatureGap:
                 RootCauseEvent(timestamp=subj_ts, source="alert", reference=ref, description=desc)
             )
 
-    for rel in triage.related:
+    # An unverified 'related' holds the context window's incidents, not the
+    # subject's, so none of them belongs on the chain (#204).
+    for rel in [] if triage.related_unverified else triage.related:
         if not isinstance(rel, dict):
             continue
         rel_ts = rel.get("timestamp") or rel.get("alerttime") or rel.get("createtime")
@@ -3610,6 +3796,12 @@ async def run_investigate_deep(params: DeepInvestigateParams) -> DeepInvestigati
         )
         warnings.extend(f"base: {w}" for w in base.warnings)
         root_cause = _root_cause_chain(base.triage)
+        if base.triage.related_unverified:
+            warnings.append(
+                f"root cause: the {len(base.triage.related)} context incidents are left "
+                f"off the chain, because their link to alert {params.alert_id} is "
+                "unverified (the attachment lookups failed)"
+            )
         # Forward pass reuses the entity ids the base triage already resolved.
         carriers = [base.triage.subject]
         if base.triage.subject_details is not None:

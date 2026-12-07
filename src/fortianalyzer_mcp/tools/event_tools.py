@@ -13,7 +13,7 @@ from fortianalyzer_mcp.query.shape import project_payload
 from fortianalyzer_mcp.server import get_faz_client, mcp
 from fortianalyzer_mcp.tool_annotations import CREATES, READ_ONLY, UPDATES
 from fortianalyzer_mcp.utils.errors import ValidationError
-from fortianalyzer_mcp.utils.responses import error_response, redact
+from fortianalyzer_mcp.utils.responses import coerce_num, error_response, redact
 from fortianalyzer_mcp.utils.time_range import parse_time_range
 from fortianalyzer_mcp.utils.validation import get_default_adom, validate_adom
 
@@ -342,7 +342,8 @@ async def get_alert_logs(
             themselves, so they project under the event field set.
 
     Returns:
-        dict with alert logs
+        dict with alert logs. ``warnings`` names a reply that alertlogs
+        answered below 100 percent.
     """
     try:
         adom = validate_adom(adom or get_default_adom())
@@ -373,6 +374,17 @@ async def get_alert_logs(
             data = {**result, "data": inner}
         else:
             data, returned, projection_warnings = project_payload("event", result, fields)
+
+        # The envelope says how far alertlogs got. Whether it ever answers
+        # below 100 was not measured; such rows are returned with a warning
+        # (#204). A missing percentage reads as complete.
+        percentage = coerce_num(result.get("percentage")) if isinstance(result, dict) else None
+        if percentage is not None and percentage < 100:
+            projection_warnings = [
+                *projection_warnings,
+                f"alertlogs answered at {percentage:g} percent; the rows returned may not "
+                "be all of the alert's logs",
+            ]
 
         return {
             "status": "success",
