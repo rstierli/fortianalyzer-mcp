@@ -290,6 +290,32 @@ def _note_resolved(sent: str, resolved: str) -> None:
         pieces.setdefault(sent, resolved)
 
 
+#: What the tokens of the filter value being resolved opened to, one entry per
+#: token that opened, so a check on the value can leave their text out.
+_OPENED_IN_VALUE: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "faz_masking_opened_in_value", default=None
+)
+
+
+@contextmanager
+def _recording_opened_tokens() -> Iterator[list[str]]:
+    """Collect what the tokens resolved inside the block opened to."""
+    opened: list[str] = []
+    scope = _OPENED_IN_VALUE.set(opened)
+    try:
+        yield opened
+    finally:
+        _OPENED_IN_VALUE.reset(scope)
+
+
+def _note_opened(token: str, plaintext: str) -> str:
+    """Record that ``token`` opened to ``plaintext``, which goes in its place."""
+    opened = _OPENED_IN_VALUE.get()
+    if opened is not None and plaintext != token:
+        opened.append(plaintext)
+    return plaintext
+
+
 def _like_spelling_of_pieces(core: str, resolved: str, pieces: dict[str, str]) -> str:
     """``core`` resolved and written for ``like``, the caller's text as written.
 
@@ -348,9 +374,12 @@ class ArgUnmasker:
 
     def __init__(self, engine: FPEEngine) -> None:
         self._engine = engine
-        #: How a domain or email token ends under any key, lowercase: a label
-        #: of four hex digits, then the mask suffix.
-        self._suffix_token_end_re = re.compile(r"\.[0-9a-f]{4}\." + re.escape(engine.mask_suffix))
+        #: Where a domain or email token ends under any key, lowercase: a label
+        #: of four hex digits, then the mask suffix. A lookahead, so that every
+        #: place it starts is counted.
+        self._suffix_token_end_re = re.compile(
+            r"(?=\.[0-9a-f]{4}\." + re.escape(engine.mask_suffix) + ")"
+        )
 
     # -- scalar resolution ------------------------------------------------ #
 
@@ -390,7 +419,12 @@ class ArgUnmasker:
 
     def _resolve_embedded(self, text: str) -> str:
         """Resolve the tokens inside ``text``, recording each beside the whole."""
-        return self._engine.unmask_embedded(text, _note_resolved)
+
+        def opened(token: str, plaintext: str) -> None:
+            _note_resolved(token, plaintext)
+            _note_opened(token, plaintext)
+
+        return self._engine.unmask_embedded(text, opened)
 
     def resolve_scalar(self, value: str, vtype: str | None = None) -> str:
         """Resolve one argument value. ``vtype`` comes from the field name."""
@@ -433,7 +467,7 @@ class ArgUnmasker:
             logger.warning("argument carries a masking marker but does not decrypt; passed through")
             return value
         if marked is not None:
-            return marked
+            return _note_opened(candidate, marked)
         if vtype in (IP, MAC, IP_OR_HOST):
             return self._unmask_by_type(vtype, candidate)
         # A masked Host header comes back as ``<token>:<port>``, because the
@@ -546,6 +580,8 @@ class ArgUnmasker:
         # can name the host or the path alone.
         _note_resolved(host, resolved_host)
         _note_resolved(tail, resolved_tail)
+        _note_opened(host, resolved_host)
+        _note_opened(tail, resolved_tail)
         if ":" in resolved_host:  # IPv6 literal: re-bracket
             resolved_host = f"[{resolved_host}]"
             # The clause's piece is the host as it is written back; the call's
@@ -696,8 +732,8 @@ class ArgUnmasker:
                 "masking is on; the filter was not sent"
             )
 
-    def _refuse_suffix_token_left(self, resolved: str) -> None:
-        """Refuse a filter value in which a domain or email token survived resolution.
+    def _refuse_suffix_token_left(self, values: list[str], opened: list[str]) -> None:
+        """Refuse a filter value in which a domain or email token was left as typed.
 
         That form, ``<ct>.<kid>.<mask_suffix>``, carries no tag, so nothing
         tells where it starts in a longer text. The resolver opens it only
@@ -707,14 +743,22 @@ class ArgUnmasker:
         was asked about the token text.
 
         Recognised by the mask suffix after a label of four hex digits, in
-        any letter case, anywhere in ``resolved``, whatever key minted the
-        token, as a value that ends in that shape and does not open is
-        refused already. An opened token no longer appears there, so what
-        this finds was left as typed. Runs after the other refusals, whose
-        messages stay where they apply. The price: a real value of that shape
-        is refused too, and so is a token whose real value holds it.
+        any letter case, whatever key minted the token, as a value that ends in
+        that shape and does not open is refused already. Only what the caller
+        typed counts. ``values`` are the resolved values of one clause or one
+        condition and ``opened`` what their tokens opened to: each place the
+        shape starts in ``values`` is counted, less each place it starts inside
+        an opened value. So the value a token opened to never counts against
+        it, and a shape that runs across the edge of an opened value counts as
+        typed.
+        Runs after the other refusals, whose messages stay where they apply.
+        The price: typed text of that shape is refused too.
         """
-        if self._suffix_token_end_re.search(resolved.lower()):
+
+        def count(text: str) -> int:
+            return sum(1 for _ in self._suffix_token_end_re.finditer(text.lower()))
+
+        if sum(map(count, values)) > sum(map(count, opened)):
             raise ValidationError(
                 "a domain or email masking token stands inside a longer filter value, and "
                 "that token form has no tag to show where it starts in a text, so it was not "
@@ -771,20 +815,21 @@ class ArgUnmasker:
             pieces: dict[str, str] = {}
             scope = _RESOLVED_IN_CLAUSE.set(pieces)
             try:
-                if field.lower() in COMPOSITE_URL_FULL:
-                    resolved = self.resolve_url(core)
-                elif field.lower() in COMPOSITE_PREFIXED:
-                    resolved = self.resolve_prefixed(core)
-                else:
-                    vtype = FIELD_TYPES.get(field.lower())
-                    resolved = self.resolve_scalar(core, vtype)
+                with _recording_opened_tokens() as opened:
+                    if field.lower() in COMPOSITE_URL_FULL:
+                        resolved = self.resolve_url(core)
+                    elif field.lower() in COMPOSITE_PREFIXED:
+                        resolved = self.resolve_prefixed(core)
+                    else:
+                        vtype = FIELD_TYPES.get(field.lower())
+                        resolved = self.resolve_scalar(core, vtype)
             finally:
                 _RESOLVED_IN_CLAUSE.reset(scope)
             if resolved == core or _without_format_chars(core) != core:
                 self._refuse_unopened_token(
                     field, core, like=match.group("op").strip().lower() == "like"
                 )
-            self._refuse_suffix_token_left(resolved)
+            self._refuse_suffix_token_left([resolved], opened)
             if resolved == core:
                 return match.group(0)
             # A URL or a prefixed value is resolved in parts; the clause value
@@ -916,7 +961,8 @@ class ArgUnmasker:
         field = data.get("field")
         if isinstance(field, str):
             before = data.get("value")
-            data["value"] = self._unmask_entry(canonical_log_field(field), before)
+            with _recording_opened_tokens() as opened:
+                data["value"] = self._unmask_entry(canonical_log_field(field), before)
             # A condition compiles to a filter clause, so a token that did not
             # open is refused here as it is in ``unmask_filter``.
             was = before if isinstance(before, list) else [before]
@@ -924,8 +970,7 @@ class ArgUnmasker:
             for old, new in zip(was, now, strict=False):
                 if isinstance(old, str) and (new == old or _without_format_chars(old) != old):
                     self._refuse_unopened_token(canonical_log_field(field), old)
-                if isinstance(new, str):
-                    self._refuse_suffix_token_left(new)
+            self._refuse_suffix_token_left([v for v in now if isinstance(v, str)], opened)
 
         if is_model:
             return type(condition).model_validate(data)

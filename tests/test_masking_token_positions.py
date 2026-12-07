@@ -33,6 +33,14 @@ DOMAIN = "ud0plamd40y6sln.2a85.masked.invalid"
 EMAIL = "xbnx.@fnsi569_5.0.2a85.masked.invalid"
 #: ``bad.example.com`` as another key masks it; it does not open here.
 OTHER_KEY_DOMAIN = "cvrc3.scrpog9o4.25d8.masked.invalid"
+#: Tokens under KEY whose real value itself holds the shape a domain token
+#: ends in: ``foo.beef.masked.invalid`` as a domain, ``x.beef.masked.invalid``
+#: as a host name, ``/x.beef.masked.invalid/a`` as the tail of a URL, and
+#: ``x.beef.masked`` as a host name, which a typed ``.invalid`` completes.
+DOMAIN_HOLDING_THE_SHAPE = "~_91f3zkvpc4on8aje0f-83.2a85.masked.invalid"
+HOST_HOLDING_THE_SHAPE = "host-2a85-tc1qm9_~next9iba5m_82-ba53bf2d"
+URL_TAIL_HOLDING_THE_SHAPE = "url-2a85-n~nca.cyo3pn_x_ffwrgegrn_j0gsj9z4i5rqn.7-0394d810"
+HOST_HOLDING_PART_OF_IT = "host-2a85-tuohotmr50xnk-7a1c872e"
 #: A token of each suffix kind, with the log field that carries it.
 SUFFIX_TOKENS = pytest.mark.parametrize(
     ("field", "token"), [("qname", DOMAIN), ("sender", EMAIL)], ids=["domain", "email"]
@@ -437,6 +445,8 @@ INSIDE_VALUE_CONDITIONS = {
     "another key's token, contains": ("msg", "contains", f"query {OTHER_KEY_DOMAIN} blocked"),
     "another key's token, ne": ("msg", "ne", f"query {OTHER_KEY_DOMAIN} blocked"),
     "another key's token, in": ("msg", "in", [f"query {OTHER_KEY_DOMAIN} blocked", "other text"]),
+    "not_contains": ("msg", "not_contains", f"query {DOMAIN} blocked"),
+    "in, the second member": ("msg", "in", ["other text", f"query {DOMAIN} blocked"]),
 }
 #: Each other tool that takes a filter, with that value in it.
 FILTER_TOOL_ARGUMENTS: dict[str, dict[str, Any]] = {
@@ -607,3 +617,109 @@ class TestWhereADomainOrEmailTokenStillOpens:
 
         assert result["status"] == "success", result
         assert _filters_sent(served["client"]) == [expression]
+
+
+@skip_if_dynamic_mode
+class TestATokenThatOpensIsNotJudgedByWhatItOpensTo:
+    """Only what the caller typed and resolution left in place is checked."""
+
+    @pytest.mark.parametrize(
+        ("arguments", "sent"),
+        [
+            (
+                {"filter": f'qname=="{DOMAIN_HOLDING_THE_SHAPE}"'},
+                'qname=="foo.beef.masked.invalid"',
+            ),
+            (
+                {"filter": f'qname!="{DOMAIN_HOLDING_THE_SHAPE}"'},
+                'qname!="foo.beef.masked.invalid"',
+            ),
+            (
+                {"filter": f'msg like "%{DOMAIN_HOLDING_THE_SHAPE}%"'},
+                'msg like "%foo.beef.masked.invalid%"',
+            ),
+            (
+                {
+                    "filters": [
+                        FilterCondition(field="qname", op="eq", value=DOMAIN_HOLDING_THE_SHAPE)
+                    ]
+                },
+                "qname==foo.beef.masked.invalid",
+            ),
+            (
+                {
+                    "filters": [
+                        FilterCondition(field="msg", op="contains", value=DOMAIN_HOLDING_THE_SHAPE)
+                    ]
+                },
+                'msg like "%foo.beef.masked.invalid%"',
+            ),
+            (
+                {"filter": f'msg!="query {HOST_HOLDING_THE_SHAPE} blocked"'},
+                'msg!="query x.beef.masked.invalid blocked"',
+            ),
+            (
+                {"filter": f'url!="https://{DOMAIN_HOLDING_THE_SHAPE}/a"'},
+                'url!="https://foo.beef.masked.invalid/a"',
+            ),
+            (
+                {"filter": f'url!="https://www.example.net/{URL_TAIL_HOLDING_THE_SHAPE}"'},
+                'url!="https://www.example.net/x.beef.masked.invalid/a"',
+            ),
+        ],
+        ids=[
+            "domain, raw ==",
+            "domain, raw !=",
+            "domain, alone between the % of like",
+            "domain, structured eq",
+            "domain, structured contains",
+            "host token inside a text",
+            "domain as the host of a URL",
+            "the tail of a URL",
+        ],
+    )
+    async def test_it_is_sent_with_the_value_it_stands_for(
+        self, served: dict[str, Any], arguments: dict[str, Any], sent: str
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, **arguments)
+
+        assert result["status"] == "success", result
+        assert _filters_sent(served["client"]) == [sent]
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"filter": f'url!="https://{DOMAIN_HOLDING_THE_SHAPE}/{DOMAIN}/a"'},
+            {"filter": f'msg!="{HOST_HOLDING_THE_SHAPE} asked for {DOMAIN} today"'},
+            {
+                "filters": [
+                    FilterCondition(
+                        field="msg",
+                        op="in",
+                        value=[DOMAIN_HOLDING_THE_SHAPE, f"query {DOMAIN} blocked"],
+                    )
+                ]
+            },
+            {"filter": f'msg=="see {HOST_HOLDING_PART_OF_IT}.invalid now"'},
+            {
+                "filter": (
+                    f'url!="https://see.beef.masked.invalid.example.com/{URL_TAIL_HOLDING_THE_SHAPE}"'
+                )
+            },
+        ],
+        ids=[
+            "as the URL host, a domain token left in the path",
+            "a host token inside a text, a domain token left beside it",
+            "one in member, a domain token left in the other",
+            "the shape completed by the text after the value",
+            "typed in the URL host, the URL tail opens",
+        ],
+    )
+    async def test_a_token_left_beside_it_is_still_refused(
+        self, served: dict[str, Any], arguments: dict[str, Any]
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, **arguments)
+
+        assert _is_refusal(result, INSIDE_VALUE_REFUSAL, "masked.invalid"), result
+        assert "beef" not in json.dumps(result)
+        assert served["client"].calls == []
