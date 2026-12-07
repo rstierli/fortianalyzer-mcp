@@ -24,6 +24,7 @@ from fortianalyzer_mcp.utils.time_range import parse_time_range
 from fortianalyzer_mcp.utils.validation import (
     ValidationError,
     assert_within_directory,
+    base64_decoded_size,
     get_default_adom,
     strip_device,
     validate_adom,
@@ -31,6 +32,10 @@ from fortianalyzer_mcp.utils.validation import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Size limits of save_report
+MAX_EXTRACT_SIZE = 100 * 1024 * 1024  # 100MB per file
+MAX_TOTAL_SIZE = 500 * 1024 * 1024  # 500MB total
 
 
 def _get_client() -> FortiAnalyzerClient:
@@ -994,6 +999,13 @@ async def run_and_wait_report(
         return {"status": "error", "message": redact(str(e))}
 
 
+def _refuse_and_remove(saved_files: list[str], message: str) -> dict[str, Any]:
+    """Remove the files this save_report call wrote, and answer with ``message``."""
+    for saved in saved_files:
+        os.remove(saved)
+    return {"status": "error", "message": f"{message} No files were saved."}
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def save_report(
     tid: str,
@@ -1048,6 +1060,15 @@ async def save_report(
         if not data_b64:
             return {"status": "error", "message": "No report data received"}
 
+        # No call writes more than MAX_TOTAL_SIZE, so larger data is refused
+        # before it is decoded.
+        data_size = base64_decoded_size(data_b64)
+        if data_size > MAX_TOTAL_SIZE:
+            return {
+                "status": "error",
+                "message": f"Report data too large: {data_size} bytes, max {MAX_TOTAL_SIZE}",
+            }
+
         # Decode base64 data
         logger.info("Decoding base64 data")
         try:
@@ -1056,8 +1077,6 @@ async def save_report(
             return {"status": "error", "message": f"Failed to decode base64: {e}"}
 
         # Extract ZIP contents with size limit for security
-        MAX_EXTRACT_SIZE = 100 * 1024 * 1024  # 100MB per file
-        MAX_TOTAL_SIZE = 500 * 1024 * 1024  # 500MB total
         saved_files: list[str] = []
         total_extracted = 0
 
@@ -1073,18 +1092,19 @@ async def save_report(
                     if filename.endswith("/"):
                         continue
 
-                    # Check file size before extraction (ZIP bomb protection)
+                    # Check file size before extraction (ZIP bomb protection).
+                    # A refusal removes the members this call already wrote.
                     info = zf.getinfo(filename)
                     if info.file_size > MAX_EXTRACT_SIZE:
-                        return {
-                            "status": "error",
-                            "message": f"File too large: {filename} ({info.file_size} bytes, max {MAX_EXTRACT_SIZE})",
-                        }
+                        return _refuse_and_remove(
+                            saved_files,
+                            f"File too large: {filename} ({info.file_size} bytes, max {MAX_EXTRACT_SIZE}).",
+                        )
                     if total_extracted + info.file_size > MAX_TOTAL_SIZE:
-                        return {
-                            "status": "error",
-                            "message": f"Total extraction size exceeds limit ({MAX_TOTAL_SIZE} bytes)",
-                        }
+                        return _refuse_and_remove(
+                            saved_files,
+                            f"Total extraction size exceeds limit ({MAX_TOTAL_SIZE} bytes).",
+                        )
 
                     # Read file content. The central-directory file_size above is
                     # untrusted metadata; cap the actual decompressed bytes too.
@@ -1104,16 +1124,16 @@ async def save_report(
                             "message": f"Corrupt report archive: could not extract {filename} ({e}). No files were saved.",
                         }
                     if len(content) > MAX_EXTRACT_SIZE:
-                        return {
-                            "status": "error",
-                            "message": f"File too large: {filename} (exceeds {MAX_EXTRACT_SIZE} bytes)",
-                        }
+                        return _refuse_and_remove(
+                            saved_files,
+                            f"File too large: {filename} (exceeds {MAX_EXTRACT_SIZE} bytes).",
+                        )
                     total_extracted += len(content)
                     if total_extracted > MAX_TOTAL_SIZE:
-                        return {
-                            "status": "error",
-                            "message": f"Total extraction size exceeds limit ({MAX_TOTAL_SIZE} bytes)",
-                        }
+                        return _refuse_and_remove(
+                            saved_files,
+                            f"Total extraction size exceeds limit ({MAX_TOTAL_SIZE} bytes).",
+                        )
 
                     # Determine output filename
                     # Use original filename or create based on report name
@@ -1147,6 +1167,12 @@ async def save_report(
             # Not a ZIP file - save raw data directly
             logger.info("Data is not a ZIP file, saving directly")
             ext = output_format.lower()
+            # One file, held to the limit of a file in an archive.
+            if len(zip_data) > MAX_EXTRACT_SIZE:
+                return {
+                    "status": "error",
+                    "message": f"File too large: {report_name}.{ext} ({len(zip_data)} bytes, max {MAX_EXTRACT_SIZE})",
+                }
             output_file = output_path / f"{report_name}.{ext}"
 
             counter = 1

@@ -148,14 +148,22 @@ _FILTER_CLAUSE_RE = re.compile(
 )
 _FILTER_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 #: A value that is exactly one masking token, by shape: marker, key id, payload
-#: and, for a v2 token, the tag. Used only to tell a plaintext's own ``%`` and
-#: ``_`` from the caller's text around an embedded token; it resolves nothing.
+#: and, for a v2 token, the tag. Under ``like``, a clause value of this shape
+#: whose pieces do not rebuild it is spelled whole, every ``%`` and ``_``
+#: escaped (:func:`_like_spelling_of_pieces`); it resolves nothing.
 #: Case-insensitive like ``_V2_SHAPE_RE``: a token whose marker came back
 #: re-cased still resolves, and its plaintext's wildcards must still be escaped.
 _WHOLE_TOKEN_RE = re.compile(
     r"^(?:ip4|ip6|mac|sn|url|host|user)-[0-9a-f]{4}-[A-Za-z0-9._~-]+(?:-[0-9a-f]{8})?$",
     re.IGNORECASE,
 )
+#: Where a label of four hex digits starts, ``.<kid>.``. A lookahead, so two
+#: such labels in a row share the dot between them and both are found. In a
+#: domain or email token, ``<ct>.<kid>.<mask_suffix>``, one of them is the key
+#: id.
+_KEY_ID_LABEL_RE = re.compile(r"(?=\.[0-9a-f]{4}\.)")
+#: A character no token is written with, lowercase.
+_NOT_TOKEN_CHAR_RE = re.compile(r"[^a-z0-9._~-]")
 
 
 def _without_format_chars(text: str) -> str:
@@ -254,15 +262,83 @@ def recording_resolved_values() -> Iterator[dict[str, str]]:
         _RESOLVED_FOR_CALL.reset(token)
 
 
+#: What one filter clause resolved, ``{text sent: what it resolved to}``, each
+#: as it stands, an IPv6 URL host in the brackets it is written back in. A
+#: value that only lost its outer whitespace is not in it. A ``like`` pattern
+#: holds the caller's text and the resolved values side by side, and is spelled
+#: from these pieces (:func:`_like_spelling_of_pieces`).
+_RESOLVED_IN_CLAUSE: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "faz_masking_resolved_in_clause", default=None
+)
+
+
 def _note_resolved(sent: str, resolved: str) -> None:
     """Remember that ``sent`` was resolved to ``resolved`` for this call.
 
     Both without their outer whitespace: a tool strips an argument before it
     quotes it, and the output side looks for the value as it is recorded.
+    Inside a filter clause, also for that clause, as they stand, unless
+    nothing but the outer whitespace was dropped.
     """
     record = _RESOLVED_FOR_CALL.get()
     if record is not None and resolved != sent:
         record.setdefault(resolved.strip(), sent.strip())
+    pieces = _RESOLVED_IN_CLAUSE.get()
+    if pieces is not None and resolved not in (sent, sent.strip()):
+        pieces.setdefault(sent, resolved)
+
+
+def _like_spelling_of_pieces(core: str, resolved: str, pieces: dict[str, str]) -> str:
+    """``core`` resolved and written for ``like``, the caller's text as written.
+
+    The caller wrote ``core`` for ``like``: its ``%`` and ``_`` are wildcards
+    and its backslashes escapes. What a piece resolved to is the plaintext's
+    own, so each piece goes back in its place spelled for ``like``: its
+    backslashes doubled, its ``%`` and ``_`` escaped (a ``_`` in a token's
+    payload goes with the token), the spaces the caller wrote around it kept.
+    A value with a shorter piece inside it is not a piece: the rest of it is
+    the caller's text. A resolver reads a value without the spaces at its two
+    ends, so the pieces also rebuild ``resolved`` when they differ from it
+    only by those; the caller's spaces are then kept too, and with no piece at
+    all ``core`` goes out as written.
+
+    Where the pieces do not rebuild ``resolved`` (a URL is written back with
+    its scheme lower-cased and its port as a number), which ``%`` and ``_``
+    are whose cannot be told. A ``core`` with the shape of one token is then
+    spelled whole, all of it escaped. Otherwise, with a backslash of the
+    caller's, ``resolved`` is written as it is; without one, its backslashes
+    are doubled and its ``%`` and ``_`` are left as they are.
+    """
+    own = sorted(
+        (
+            sent
+            for sent in pieces
+            if sent
+            and not any(
+                0 < len(other.strip()) < len(sent.strip()) and other.strip() in sent
+                for other in pieces
+            )
+        ),
+        key=len,
+        reverse=True,
+    )
+    rebuilt, spelled = core, core
+    if own:
+        found = re.compile("|".join(map(re.escape, own)))
+        rebuilt = found.sub(lambda piece: pieces[piece.group(0)], core)
+        spelled = found.sub(
+            lambda piece: piece.group(0).replace(
+                piece.group(0).strip(" "), like_spelling(pieces[piece.group(0)]), 1
+            ),
+            core,
+        )
+    if resolved in (rebuilt, rebuilt.strip(" ")):
+        return spelled
+    if _WHOLE_TOKEN_RE.fullmatch(core):
+        return like_spelling(resolved)
+    if "\\" in core:
+        return resolved
+    return like_spelling(resolved, escape_wildcards=False)
 
 
 class ArgUnmasker:
@@ -467,6 +543,11 @@ class ArgUnmasker:
         _note_resolved(tail, resolved_tail)
         if ":" in resolved_host:  # IPv6 literal: re-bracket
             resolved_host = f"[{resolved_host}]"
+            # The clause's piece is the host as it is written back; the call's
+            # record keeps the bare address, which a reply can name alone.
+            pieces = _RESOLVED_IN_CLAUSE.get()
+            if pieces is not None and host in pieces:
+                pieces[host] = resolved_host
         netloc = f"{resolved_host}:{port}" if port is not None else resolved_host
         prefix = f"{parts.scheme}://" if parts.scheme else "//"
         return f"{prefix}{netloc}{resolved_tail}"
@@ -504,14 +585,48 @@ class ArgUnmasker:
         A marker, four hex digits and a payload, with the tag or without it: a
         token that lost its tag, or lost or gained a character, has no tag
         left to be known by. Or the domain and email form, which ends in the
-        mask suffix; a dot after it is the DNS root.
+        mask suffix; a dot after it is the DNS root. That form has no tag at
+        all, so it is also known when its end lost or gained characters
+        (:meth:`_ends_in_mask_suffix`).
         """
         candidate = text.strip().rstrip(".")
         return bool(
             self._engine.is_v2_shaped(candidate)
             or _WHOLE_TOKEN_RE.fullmatch(candidate)
-            or candidate.lower().endswith("." + self._engine.mask_suffix)
+            or self._ends_in_mask_suffix(candidate)
         )
+
+    def _ends_in_mask_suffix(self, candidate: str) -> bool:
+        """Whether ``candidate`` ends like a domain or email token.
+
+        ``<ct>.<kid>.<mask_suffix>``, whole, cut short or run on. Cut short:
+        what follows a label of four hex digits is the start of the suffix,
+        with the suffix's first label whole, so a name that ends in a
+        shorter label (``mail.cafe.mask``) is not taken for a token. Run on: the
+        whole suffix follows such a label, and after it only characters a
+        token is written with. Every label of four hex digits is tried as the
+        key id, since labels added after the suffix can have that shape too.
+        One pass over the value; no copy longer than the suffix.
+        """
+        suffix = self._engine.mask_suffix
+        lowered = candidate.lower()
+        if lowered.endswith("." + suffix):
+            return True
+        first_label = suffix.split(".")[0]
+        # Where the last character no token is written with ends: a run-on
+        # suffix must reach past it.
+        token_tail = max((m.end() for m in _NOT_TOKEN_CHAR_RE.finditer(lowered)), default=0)
+        for label in _KEY_ID_LABEL_RE.finditer(lowered):
+            at = label.start() + len(".0000.")
+            left = len(lowered) - at
+            if left <= 0:
+                continue
+            if left <= len(suffix):
+                if suffix.startswith(lowered[at:]) and lowered.startswith(first_label, at):
+                    return True
+            elif lowered.startswith(suffix, at) and at + len(suffix) >= token_tail:
+                return True
+        return False
 
     @staticmethod
     def _token_positions(field: str, value: str, *, like: bool) -> Iterator[str]:
@@ -576,6 +691,23 @@ class ArgUnmasker:
                 "masking is on; the filter was not sent"
             )
 
+    def _refuse_unopened_device(self, value: str) -> None:
+        """Refuse a ``device`` argument that is a masking token that did not open.
+
+        Left as written, it went out as the name of the device the request is
+        for. Refused by shape, as a filter value is
+        (:meth:`_refuse_unopened_token`), with the value as a whole as the one
+        position: a real device name of that shape is refused as well, and the
+        message says so.
+        """
+        if self._is_token_shaped(value):
+            raise ValidationError(
+                "the device argument has the shape of a masking token and did not resolve: "
+                "it was minted under another key, it was altered (a character lost or "
+                "added), or it is a real device name of that shape, which this argument "
+                "cannot carry while masking is on; nothing was sent"
+            )
+
     def unmask_filter(self, expression: str) -> str:
         """Resolve tokens inside a FAZ filter expression.
 
@@ -603,13 +735,18 @@ class ArgUnmasker:
                 wc = re.match(r"^(%*)(.*?)(%*)$", raw)
                 if wc:
                     lead, core, trail = wc.group(1), wc.group(2), wc.group(3)
-            if field.lower() in COMPOSITE_URL_FULL:
-                resolved = self.resolve_url(core)
-            elif field.lower() in COMPOSITE_PREFIXED:
-                resolved = self.resolve_prefixed(core)
-            else:
-                vtype = FIELD_TYPES.get(field.lower())
-                resolved = self.resolve_scalar(core, vtype)
+            pieces: dict[str, str] = {}
+            scope = _RESOLVED_IN_CLAUSE.set(pieces)
+            try:
+                if field.lower() in COMPOSITE_URL_FULL:
+                    resolved = self.resolve_url(core)
+                elif field.lower() in COMPOSITE_PREFIXED:
+                    resolved = self.resolve_prefixed(core)
+                else:
+                    vtype = FIELD_TYPES.get(field.lower())
+                    resolved = self.resolve_scalar(core, vtype)
+            finally:
+                _RESOLVED_IN_CLAUSE.reset(scope)
             if resolved == core or _without_format_chars(core) != core:
                 self._refuse_unopened_token(
                     field, core, like=match.group("op").strip().lower() == "like"
@@ -635,13 +772,15 @@ class ArgUnmasker:
             is_like = match.group("op").strip().lower() == "like"
             escaped = resolved
             if is_like:
-                # The whole value was one token, so every ``%`` and ``_`` in the
-                # plaintext is the plaintext's own: write them as the characters
-                # (``\%`` and ``\_``, measured). Around an embedded token the
-                # caller's own wildcards sit in the same text and cannot be told
-                # apart, so there they stay as written.
-                whole = _WHOLE_TOKEN_RE.fullmatch(core) is not None
-                escaped = like_spelling(resolved, escape_wildcards=whole)
+                # Where the pieces resolved rebuild the value, each is spelled
+                # in its place (its ``%`` and ``_`` as the characters, ``\%``
+                # and ``\_``, measured, and a backslash doubled), and the
+                # caller's text around them, wildcards and escapes included,
+                # stays as written. Where they do not rebuild it, whose a ``%``
+                # or ``_`` is cannot be told, and
+                # :func:`_like_spelling_of_pieces` keeps the whole-value
+                # fallbacks.
+                escaped = _like_spelling_of_pieces(core, resolved, pieces)
             if is_like and not quote:
                 # An unquoted pattern is quoted on the way out, as a bare
                 # comparison value is below, and keeps the ``like`` writing.
@@ -758,7 +897,7 @@ class ArgUnmasker:
 
     # -- recursive argument walk ------------------------------------------- #
 
-    def unmask_args(self, args: dict[str, Any]) -> dict[str, Any]:
+    def unmask_args(self, args: dict[str, Any], *, nested: bool = False) -> dict[str, Any]:
         """Resolve tokens across a tool's keyword arguments, at any depth.
 
         An argument that names a thing (``NAMING_ARGS``) is returned as sent,
@@ -767,11 +906,21 @@ class ArgUnmasker:
         and not in ``_unmask_entry`` because that method also types a
         structured filter condition's value by its FIELD name, and a log field
         can share a name with one of these arguments.
+
+        The tool's own ``device`` argument, when it is a token that did not
+        open, is refused (:meth:`_refuse_unopened_device`). Decided here for
+        the same reason, so a condition on the log field ``device`` keeps the
+        refusal of a filter value. ``nested`` is set for a mapping inside an
+        argument, which this check does not cover.
         """
-        return {
+        resolved = {
             key: value if key.lower() in NAMING_ARGS else self._unmask_entry(key, value)
             for key, value in args.items()
         }
+        device = args.get("device")
+        if not nested and isinstance(device, str) and resolved["device"] == device:
+            self._refuse_unopened_device(device)
+        return resolved
 
     def _unmask_entry(self, key: str, value: Any) -> Any:
         lowered = key.lower()
@@ -817,14 +966,14 @@ class ArgUnmasker:
             return self.unmask_filter_conditions(value)
         if isinstance(value, dict):
             # e.g. the #44 dispatcher's nested "params" object
-            return self.unmask_args(value)
+            return self.unmask_args(value, nested=True)
         return value
 
     def _unmask_any(self, value: Any) -> Any:
         if self._is_filter_condition(value):
             return self.unmask_filter_conditions(value)
         if isinstance(value, dict):
-            return self.unmask_args(value)
+            return self.unmask_args(value, nested=True)
         if isinstance(value, list):
             return [self._unmask_any(item) for item in value]
         if isinstance(value, str):

@@ -11,8 +11,10 @@ import base64
 import io
 import logging
 import os
+import re
 import zipfile
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fortianalyzer_mcp.api.client import FortiAnalyzerClient
@@ -24,6 +26,7 @@ from fortianalyzer_mcp.utils.time_range import parse_time_range
 from fortianalyzer_mcp.utils.validation import (
     ValidationError,
     assert_within_directory,
+    base64_decoded_size,
     build_device_filter,
     get_default_adom,
     plain_filter_token,
@@ -52,6 +55,34 @@ def _get_client() -> FortiAnalyzerClient:
     if not client:
         raise RuntimeError("FortiAnalyzer client not initialized")
     return client
+
+
+def _has_capture_of(directory: Path, session_id: object) -> bool:
+    """Whether ``directory`` holds a capture of ``session_id``.
+
+    A capture is named ``<member>_<session>_<YYYYMMDD>_<HHMMSS>.pcap``, with
+    ``_<n>`` before ``.pcap`` when the name was taken. The session id is read
+    by its position from the end of the name, so a session id equal to the
+    date, the time or the number of a name does not match it.
+    """
+    tail = re.compile(rf"_{re.escape(str(session_id))}_[0-9]{{8}}_[0-9]{{6}}(?:_[0-9]+)?\.pcap\Z")
+    return any(tail.search(path.name) for path in directory.iterdir())
+
+
+def _unused_path(directory: Path, filename: str) -> Path:
+    """``directory / filename``, numbered ``<stem>_1<suffix>``, ``_2`` ... when taken.
+
+    A capture name carries a timestamp to the second, so two captures saved
+    in one second can get the same name. save_report numbers its files the
+    same way.
+    """
+    candidate = directory / filename
+    stem, suffix = os.path.splitext(filename)
+    counter = 1
+    while candidate.exists():
+        candidate = directory / f"{stem}_{counter}{suffix}"
+        counter += 1
+    return candidate
 
 
 async def _parse_time_range(time_range: str) -> dict[str, str]:
@@ -548,6 +579,14 @@ async def get_pcap_by_session(
                 "message": "No PCAP data in response",
             }
 
+        # The archive is held to the PCAP limit before it is decoded.
+        if base64_decoded_size(data_b64) > MAX_PCAP_SIZE:
+            return {
+                "status": "error",
+                "session_id": session_id,
+                "message": f"PCAP file too large: exceeds {MAX_PCAP_SIZE} bytes",
+            }
+
         # Decode and extract PCAP
         try:
             zip_data = base64.b64decode(data_b64)
@@ -599,7 +638,9 @@ async def get_pcap_by_session(
 
                     # Defense-in-depth: ensure the resolved path stays inside
                     # the validated output directory.
-                    out_file = assert_within_directory(output_path / out_filename, output_path)
+                    out_file = assert_within_directory(
+                        _unused_path(output_path, out_filename), output_path
+                    )
                     with open(out_file, "wb") as f:
                         f.write(content)
 
@@ -697,6 +738,10 @@ async def download_pcap_by_url(
         if not data_b64:
             return {"status": "error", "message": "No PCAP data in response"}
 
+        # The archive is held to the PCAP limit before it is decoded.
+        if base64_decoded_size(data_b64) > MAX_PCAP_SIZE:
+            return {"status": "error", "message": f"PCAP too large: exceeds {MAX_PCAP_SIZE} bytes"}
+
         # Decode
         try:
             zip_data = base64.b64decode(data_b64)
@@ -744,7 +789,9 @@ async def download_pcap_by_url(
 
                     # Defense-in-depth: ensure the resolved path stays inside
                     # the validated output directory.
-                    out_file = assert_within_directory(output_path / out_filename, output_path)
+                    out_file = assert_within_directory(
+                        _unused_path(output_path, out_filename), output_path
+                    )
                     with open(out_file, "wb") as f:
                         f.write(content)
 
@@ -930,12 +977,10 @@ async def search_and_download_pcaps(
             seen_sessions.add(session_id)
 
             # Check if already exists
-            if skip_existing:
-                existing = list(output_path.glob(f"*_{session_id}_*.pcap"))
-                if existing:
-                    logger.info(f"Skipping session {session_id} - already exists")
-                    skipped_count += 1
-                    continue
+            if skip_existing and _has_capture_of(output_path, session_id):
+                logger.info(f"Skipping session {session_id} - already exists")
+                skipped_count += 1
+                continue
 
             # Download PCAP
             try:
@@ -944,6 +989,12 @@ async def search_and_download_pcaps(
 
                 if not isinstance(pcap_result, dict) or not pcap_result.get("data"):
                     errors.append(f"Session {session_id}: No data in response")
+                    failed_count += 1
+                    continue
+
+                # The archive is held to the PCAP limit before it is decoded.
+                if base64_decoded_size(pcap_result["data"]) > MAX_PCAP_SIZE:
+                    errors.append(f"Session {session_id}: File too large")
                     failed_count += 1
                     continue
 
@@ -975,7 +1026,9 @@ async def search_and_download_pcaps(
 
                         # Defense-in-depth: ensure the resolved path stays
                         # inside the validated output directory.
-                        out_file = assert_within_directory(output_path / out_filename, output_path)
+                        out_file = assert_within_directory(
+                            _unused_path(output_path, out_filename), output_path
+                        )
                         with open(out_file, "wb") as f:
                             f.write(content)
 

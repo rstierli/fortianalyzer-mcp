@@ -7,6 +7,7 @@ Follows the same pattern as test_system_tools.py to avoid server initialization.
 import base64
 import io
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -917,3 +918,332 @@ class TestPcapBySessionRowSelection:
         assert result["status"] == "success"
         assert fake.fetched == ["pcap-ref-3"]
         assert result["attack_info"]["attack"] == "Third.Attack"
+
+
+def _capture_b64(content: bytes, member: str = "capture.pcap") -> str:
+    """A one-member ZIP holding ``content``, base64-encoded as get_pcapfile returns it."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(member, content)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+class _FrozenClock:
+    """Stands in for ``datetime`` in pcap_tools, so every capture is saved in one second."""
+
+    @staticmethod
+    def now() -> datetime:
+        return datetime(2026, 1, 2, 3, 4, 5)
+
+
+class TestCaptureNamesInOneSecond:
+    """A capture file name is the member name plus a timestamp to the second.
+
+    Two captures saved in the same second used to get one name: the second
+    replaced the first and both answers gave the same file_path (#204).
+    """
+
+    @pytest.fixture(autouse=True)
+    def _one_second(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        monkeypatch.setattr(log_tools, "_INITIAL_POLL_DELAY", 0)
+        monkeypatch.setattr(log_tools, "POLL_INTERVAL", 0)
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        monkeypatch.setattr(pcap_tools.asyncio, "sleep", no_sleep)
+        monkeypatch.setattr(pcap_tools, "datetime", _FrozenClock)
+        monkeypatch.setenv("FAZ_ALLOWED_OUTPUT_DIRS", str(tmp_path))
+
+    @pytest.mark.parametrize(
+        ("prefix", "first_name", "second_name"),
+        [
+            (None, "capture_20260102_030405.pcap", "capture_20260102_030405_1.pcap"),
+            (
+                "incident-42",
+                "capture_incident-42_20260102_030405.pcap",
+                "capture_incident-42_20260102_030405_1.pcap",
+            ),
+        ],
+        ids=["no-prefix", "prefix"],
+    )
+    async def test_download_pcap_by_url_keeps_both_captures(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path,
+        prefix: str | None,
+        first_name: str,
+        second_name: str,
+    ) -> None:
+        fake = _DownloadFaz(
+            [],
+            replies={
+                "pcap-ref-a": {"data": _capture_b64(b"first capture")},
+                "pcap-ref-b": {"data": _capture_b64(b"second capture")},
+            },
+        )
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        first = await pcap_tools.download_pcap_by_url(
+            pcapurl="pcap-ref-a", output_dir=str(tmp_path), filename_prefix=prefix
+        )
+        second = await pcap_tools.download_pcap_by_url(
+            pcapurl="pcap-ref-b", output_dir=str(tmp_path), filename_prefix=prefix
+        )
+
+        assert (first["status"], second["status"]) == ("success", "success")
+        assert Path(first["file_path"]).name == first_name
+        assert Path(second["file_path"]).name == second_name
+        assert Path(first["file_path"]).read_bytes() == b"first capture"
+        assert Path(second["file_path"]).read_bytes() == b"second capture"
+
+    async def test_get_pcap_by_session_keeps_one_session_id_from_two_devices(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        """Session ids are per device, so the same id on two devices is two captures."""
+        fake = _DownloadFaz(
+            [{"sessionid": 906654, "attack": "Test.Attack", "pcapurl": "pcap-ref-a"}],
+            replies={
+                "pcap-ref-a": {"data": _capture_b64(b"capture on the first device")},
+                "pcap-ref-b": {"data": _capture_b64(b"capture on the second device")},
+            },
+        )
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        first = await pcap_tools.get_pcap_by_session(
+            session_id=906654,
+            adom="root",
+            device="FGT60F0000000001",
+            time_range=_CUSTOM_RANGE,
+            output_dir=str(tmp_path),
+        )
+        fake.dataset = [{"sessionid": 906654, "attack": "Test.Attack", "pcapurl": "pcap-ref-b"}]
+        second = await pcap_tools.get_pcap_by_session(
+            session_id=906654,
+            adom="root",
+            device="FGT60F0000000002",
+            time_range=_CUSTOM_RANGE,
+            output_dir=str(tmp_path),
+        )
+
+        assert (first["status"], second["status"]) == ("success", "success")
+        assert Path(first["file_path"]).name == "capture_906654_20260102_030405.pcap"
+        assert Path(second["file_path"]).name == "capture_906654_20260102_030405_1.pcap"
+        assert Path(first["file_path"]).read_bytes() == b"capture on the first device"
+        assert Path(second["file_path"]).read_bytes() == b"capture on the second device"
+
+    async def test_search_and_download_pcaps_keeps_a_repeat_run_without_skip_existing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        """With skip_existing=False a second run downloads the session again.
+        It gets a file of its own, and the numbered name still matches the
+        ``*_<session>_*.pcap`` pattern skip_existing looks for."""
+        fake = _DownloadFaz([_pcap_row(1)], replies={"u1": {"data": _capture_b64(b"first run")}})
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        async def run() -> dict:
+            return await pcap_tools.search_and_download_pcaps(
+                adom="root",
+                time_range=_CUSTOM_RANGE,
+                output_dir=str(tmp_path),
+                max_downloads=5,
+                skip_existing=False,
+            )
+
+        first = await run()
+        fake.replies["u1"] = {"data": _capture_b64(b"second run")}
+        second = await run()
+
+        assert [Path(f).name for f in first["files"]] == ["capture_1001_20260102_030405.pcap"]
+        assert [Path(f).name for f in second["files"]] == ["capture_1001_20260102_030405_1.pcap"]
+        assert Path(first["files"][0]).read_bytes() == b"first run"
+        assert Path(second["files"][0]).read_bytes() == b"second run"
+        assert sorted(p.name for p in tmp_path.glob("*_1001_*.pcap")) == [
+            "capture_1001_20260102_030405.pcap",
+            "capture_1001_20260102_030405_1.pcap",
+        ]
+
+
+class _DecodeSpy:
+    """Wraps ``base64.b64decode`` and records the length of every text it is given."""
+
+    def __init__(self) -> None:
+        self._real = base64.b64decode
+        self.inputs: list[int] = []
+
+    def __call__(self, data: str) -> bytes:
+        self.inputs.append(len(data))
+        return self._real(data)
+
+
+class TestPcapSizeBeforeDecode:
+    """A payload larger than the PCAP limit is refused before it is decoded.
+
+    The limit used to be checked only on the ZIP member, after the whole
+    base64 text was decoded: a 51 MiB payload that is not a ZIP was decoded
+    in full and then refused as invalid ZIP data (#204). The payloads here
+    are zero bytes, which are not a ZIP.
+    """
+
+    OVER = 52428801  # MAX_PCAP_SIZE (50 MiB) plus one byte
+    AT = 52428800
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        monkeypatch.setattr(log_tools, "_INITIAL_POLL_DELAY", 0)
+        monkeypatch.setattr(log_tools, "POLL_INTERVAL", 0)
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        monkeypatch.setattr(pcap_tools.asyncio, "sleep", no_sleep)
+        monkeypatch.setenv("FAZ_ALLOWED_OUTPUT_DIRS", str(tmp_path))
+        self.spy = _DecodeSpy()
+        monkeypatch.setattr(pcap_tools.base64, "b64decode", self.spy)
+
+    @staticmethod
+    def _fake(size: int) -> _DownloadFaz:
+        payload = base64.b64encode(bytes(size)).decode()
+        return _DownloadFaz([_pcap_row(1)], replies={"u1": {"data": payload}})
+
+    async def test_download_pcap_by_url(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        fake = self._fake(self.OVER)
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.download_pcap_by_url(pcapurl="u1", output_dir=str(tmp_path))
+
+        assert result == {"status": "error", "message": "PCAP too large: exceeds 52428800 bytes"}
+        assert self.spy.inputs == []
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_get_pcap_by_session(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        fake = self._fake(self.OVER)
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.get_pcap_by_session(
+            session_id=1001, adom="root", time_range=_CUSTOM_RANGE, output_dir=str(tmp_path)
+        )
+
+        assert result == {
+            "status": "error",
+            "session_id": 1001,
+            "message": "PCAP file too large: exceeds 52428800 bytes",
+        }
+        assert self.spy.inputs == []
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_search_and_download_pcaps(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        fake = self._fake(self.OVER)
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.search_and_download_pcaps(
+            adom="root", time_range=_CUSTOM_RANGE, output_dir=str(tmp_path), max_downloads=5
+        )
+
+        assert (result["downloaded"], result["failed"]) == (0, 1)
+        assert result["errors"] == ["Session 1001: File too large"]
+        assert self.spy.inputs == []
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_a_payload_of_exactly_the_limit_is_decoded(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        """Control: the bound is exact. 50 MiB is decoded as before, and being
+        no ZIP it gets the answer it got before."""
+        fake = self._fake(self.AT)
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.download_pcap_by_url(pcapurl="u1", output_dir=str(tmp_path))
+
+        assert result == {"status": "error", "message": "Invalid ZIP data received"}
+        assert self.spy.inputs == [69905068]
+
+    async def test_a_small_archive_that_inflates_past_the_limit_is_still_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        """Control: the member check after the decode stays. A deflated
+        member over the limit is small on the wire."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("capture.pcap", bytes(self.OVER))
+        payload = base64.b64encode(buf.getvalue()).decode()
+        fake = _DownloadFaz([], replies={"u1": {"data": payload}})
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+
+        result = await pcap_tools.download_pcap_by_url(pcapurl="u1", output_dir=str(tmp_path))
+
+        assert result == {"status": "error", "message": "PCAP too large: 52428801 bytes"}
+        assert self.spy.inputs == [len(payload)]
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestSkipExistingReadsTheSessionByItsPosition:
+    """``skip_existing`` skips a session only when a capture of it is on disk (#204).
+
+    A capture is named ``<member>_<session>_<YYYYMMDD>_<HHMMSS>.pcap``, with
+    ``_<n>`` before ``.pcap`` when the name was taken. The session id is
+    read by its position from the end of the name. The pattern
+    ``*_<session>_*.pcap`` also matched a session id equal to the date, or
+    to the time of a numbered name, and that session was never downloaded.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _fast_and_confined(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+        monkeypatch.setattr(log_tools, "_INITIAL_POLL_DELAY", 0)
+        monkeypatch.setattr(log_tools, "POLL_INTERVAL", 0)
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        monkeypatch.setattr(pcap_tools.asyncio, "sleep", no_sleep)
+        monkeypatch.setenv("FAZ_ALLOWED_OUTPUT_DIRS", str(tmp_path))
+
+    async def _run(self, monkeypatch: pytest.MonkeyPatch, tmp_path, session: int) -> tuple:
+        fake = _DownloadFaz([{"sessionid": session, "attack": "Test.Attack", "pcapurl": "u1"}])
+        monkeypatch.setattr(pcap_tools, "get_faz_client", lambda: fake)
+        result = await pcap_tools.search_and_download_pcaps(
+            adom="root", time_range=_CUSTOM_RANGE, output_dir=str(tmp_path), max_downloads=5
+        )
+        return result, fake
+
+    @pytest.mark.parametrize(
+        ("on_disk", "session"),
+        [
+            ("capture_77_20260105_153045_1.pcap", 153045),
+            ("capture_77_20260105_153045.pcap", 20260105),
+            ("capture_77_20260105_153045_1.pcap", 1),
+        ],
+        ids=["time-of-a-numbered-name", "date", "number"],
+    )
+    async def test_a_session_equal_to_another_part_of_a_name_is_downloaded(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path, on_disk: str, session: int
+    ) -> None:
+        (tmp_path / on_disk).write_bytes(b"capture of session 77")
+
+        result, fake = await self._run(monkeypatch, tmp_path, session)
+
+        assert (result["downloaded"], result["skipped"], result["failed"]) == (1, 0, 0)
+        assert fake.fetched == ["u1"]
+
+    @pytest.mark.parametrize(
+        "on_disk",
+        [
+            "capture_77_20260105_153045.pcap",
+            "capture_77_20260105_153045_1.pcap",
+            "capture_77_20260105_153045_12.pcap",
+            "my_capture_77_20260105_153045.pcap",
+        ],
+        ids=["plain", "numbered", "numbered-12", "member-with-underscores"],
+    )
+    async def test_an_earlier_download_of_the_session_is_skipped(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path, on_disk: str
+    ) -> None:
+        """Control: an earlier capture of session 77, numbered or not."""
+        (tmp_path / on_disk).write_bytes(b"capture of session 77")
+
+        result, fake = await self._run(monkeypatch, tmp_path, 77)
+
+        assert (result["downloaded"], result["skipped"], result["failed"]) == (0, 1, 0)
+        assert fake.fetched == []
