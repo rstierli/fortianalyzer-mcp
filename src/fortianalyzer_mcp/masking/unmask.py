@@ -157,6 +157,13 @@ _WHOLE_TOKEN_RE = re.compile(
     r"^(?:ip4|ip6|mac|sn|url|host|user)-[0-9a-f]{4}-[A-Za-z0-9._~-]+(?:-[0-9a-f]{8})?$",
     re.IGNORECASE,
 )
+#: Where a label of four hex digits starts, ``.<kid>.``. A lookahead, so two
+#: such labels in a row share the dot between them and both are found. In a
+#: domain or email token, ``<ct>.<kid>.<mask_suffix>``, one of them is the key
+#: id.
+_KEY_ID_LABEL_RE = re.compile(r"(?=\.[0-9a-f]{4}\.)")
+#: A character no token is written with, lowercase.
+_NOT_TOKEN_CHAR_RE = re.compile(r"[^a-z0-9._~-]")
 
 
 def _without_format_chars(text: str) -> str:
@@ -578,14 +585,48 @@ class ArgUnmasker:
         A marker, four hex digits and a payload, with the tag or without it: a
         token that lost its tag, or lost or gained a character, has no tag
         left to be known by. Or the domain and email form, which ends in the
-        mask suffix; a dot after it is the DNS root.
+        mask suffix; a dot after it is the DNS root. That form has no tag at
+        all, so it is also known when its end lost or gained characters
+        (:meth:`_ends_in_mask_suffix`).
         """
         candidate = text.strip().rstrip(".")
         return bool(
             self._engine.is_v2_shaped(candidate)
             or _WHOLE_TOKEN_RE.fullmatch(candidate)
-            or candidate.lower().endswith("." + self._engine.mask_suffix)
+            or self._ends_in_mask_suffix(candidate)
         )
+
+    def _ends_in_mask_suffix(self, candidate: str) -> bool:
+        """Whether ``candidate`` ends like a domain or email token.
+
+        ``<ct>.<kid>.<mask_suffix>``, whole, cut short or run on. Cut short:
+        what follows a label of four hex digits is the start of the suffix,
+        with the suffix's first label whole, so a name that ends in a
+        shorter label (``mail.cafe.mask``) is not taken for a token. Run on: the
+        whole suffix follows such a label, and after it only characters a
+        token is written with. Every label of four hex digits is tried as the
+        key id, since labels added after the suffix can have that shape too.
+        One pass over the value; no copy longer than the suffix.
+        """
+        suffix = self._engine.mask_suffix
+        lowered = candidate.lower()
+        if lowered.endswith("." + suffix):
+            return True
+        first_label = suffix.split(".")[0]
+        # Where the last character no token is written with ends: a run-on
+        # suffix must reach past it.
+        token_tail = max((m.end() for m in _NOT_TOKEN_CHAR_RE.finditer(lowered)), default=0)
+        for label in _KEY_ID_LABEL_RE.finditer(lowered):
+            at = label.start() + len(".0000.")
+            left = len(lowered) - at
+            if left <= 0:
+                continue
+            if left <= len(suffix):
+                if suffix.startswith(lowered[at:]) and lowered.startswith(first_label, at):
+                    return True
+            elif lowered.startswith(suffix, at) and at + len(suffix) >= token_tail:
+                return True
+        return False
 
     @staticmethod
     def _token_positions(field: str, value: str, *, like: bool) -> Iterator[str]:
@@ -648,6 +689,23 @@ class ArgUnmasker:
                 "was minted under another key, it was altered (a character lost or added), "
                 "or it is a real value of that shape, which a filter cannot carry while "
                 "masking is on; the filter was not sent"
+            )
+
+    def _refuse_unopened_device(self, value: str) -> None:
+        """Refuse a ``device`` argument that is a masking token that did not open.
+
+        Left as written, it went out as the name of the device the request is
+        for. Refused by shape, as a filter value is
+        (:meth:`_refuse_unopened_token`), with the value as a whole as the one
+        position: a real device name of that shape is refused as well, and the
+        message says so.
+        """
+        if self._is_token_shaped(value):
+            raise ValidationError(
+                "the device argument has the shape of a masking token and did not resolve: "
+                "it was minted under another key, it was altered (a character lost or "
+                "added), or it is a real device name of that shape, which this argument "
+                "cannot carry while masking is on; nothing was sent"
             )
 
     def unmask_filter(self, expression: str) -> str:
@@ -839,7 +897,7 @@ class ArgUnmasker:
 
     # -- recursive argument walk ------------------------------------------- #
 
-    def unmask_args(self, args: dict[str, Any]) -> dict[str, Any]:
+    def unmask_args(self, args: dict[str, Any], *, nested: bool = False) -> dict[str, Any]:
         """Resolve tokens across a tool's keyword arguments, at any depth.
 
         An argument that names a thing (``NAMING_ARGS``) is returned as sent,
@@ -848,11 +906,21 @@ class ArgUnmasker:
         and not in ``_unmask_entry`` because that method also types a
         structured filter condition's value by its FIELD name, and a log field
         can share a name with one of these arguments.
+
+        The tool's own ``device`` argument, when it is a token that did not
+        open, is refused (:meth:`_refuse_unopened_device`). Decided here for
+        the same reason, so a condition on the log field ``device`` keeps the
+        refusal of a filter value. ``nested`` is set for a mapping inside an
+        argument, which this check does not cover.
         """
-        return {
+        resolved = {
             key: value if key.lower() in NAMING_ARGS else self._unmask_entry(key, value)
             for key, value in args.items()
         }
+        device = args.get("device")
+        if not nested and isinstance(device, str) and resolved["device"] == device:
+            self._refuse_unopened_device(device)
+        return resolved
 
     def _unmask_entry(self, key: str, value: Any) -> Any:
         lowered = key.lower()
@@ -898,14 +966,14 @@ class ArgUnmasker:
             return self.unmask_filter_conditions(value)
         if isinstance(value, dict):
             # e.g. the #44 dispatcher's nested "params" object
-            return self.unmask_args(value)
+            return self.unmask_args(value, nested=True)
         return value
 
     def _unmask_any(self, value: Any) -> Any:
         if self._is_filter_condition(value):
             return self.unmask_filter_conditions(value)
         if isinstance(value, dict):
-            return self.unmask_args(value)
+            return self.unmask_args(value, nested=True)
         if isinstance(value, list):
             return [self._unmask_any(item) for item in value]
         if isinstance(value, str):
