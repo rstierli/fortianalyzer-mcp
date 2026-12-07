@@ -1080,8 +1080,11 @@ class FortiAnalyzerClient:
             logger.error(f"Invalid JSON response: {response.text[:500]}")
             raise APIError(f"Invalid JSON response: {e}") from e
 
-        # Debug logging - show what we received (with sensitive data masked)
-        logger.debug(f"API Response: {sanitize_json_for_logging(result, indent=2)[:2000]}")
+        # Debug logging - show what we received (with sensitive data masked).
+        # The text is the whole reply written out, so it is built only when
+        # it is logged.
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"API Response: {sanitize_json_for_logging(result, indent=2)[:2000]}")
 
         # A JSON-RPC answer to one request is an object. The checks below are
         # membership tests, which on a list read its items: [] passed as the
