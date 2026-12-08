@@ -25,6 +25,7 @@ import requests
 from mcp.server.mcpserver import MCPServer
 from pyFMG.fortimgr import FortiManager
 
+import fortianalyzer_mcp.api.client as client_module
 import fortianalyzer_mcp.server as server_module
 import fortianalyzer_mcp.tools.log_tools as log_tools
 import fortianalyzer_mcp.tools.system_tools as system_tools
@@ -40,10 +41,12 @@ def _client(
     status: bytes = CLEAN_STATUS,
     row: bytes = CLEAN_ROW,
     replace: dict[str, bytes] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> FortiAnalyzerClient:
     """A client whose appliance answers ``/sys/status`` with ``status`` and a
     log search with one page holding ``row``, each as raw JSON text. A whole
-    reply in ``replace`` stands in for the one to its URL."""
+    reply in ``replace`` stands in for the one to its URL, and ``headers`` are
+    those of every reply."""
     replies = {
         "/sys/status": b'{"result": [{"status": {"code": 0, "message": "OK"}, '
         b'"url": "/sys/status", "data": ' + status + b"}]}",
@@ -57,6 +60,7 @@ def _client(
         reply = requests.Response()
         reply.status_code = 200
         reply._content = replies[json.loads(data)["params"][0]["url"]]
+        reply.headers.update(headers or {})
         return reply
 
     fmg = FortiManager("faz.example.com", "admin", "password")
@@ -228,3 +232,138 @@ class TestMaskingOn:
         assert out["status"] == "success", out
         assert out["logs"][0]["user"].startswith("masked-unrepresentable-")
         assert "doe" not in json.dumps(out)
+
+
+class TestWhereTheSurrogateStands:
+    """The raw LogView path, which carries the log pages: every place a lone
+    surrogate can stand in a row, and what is not one."""
+
+    @pytest.mark.parametrize(
+        ("row", "expected"),
+        [
+            (b'{"action": "deny\\uD800"}', {"action": "deny\ufffd"}),
+            (b'{"action": "deny\\udc00"}', {"action": "deny\ufffd"}),
+            (b'{"action": "deny\\udfff"}', {"action": "deny\ufffd"}),
+            (b'{"action": "\\udbff"}', {"action": "\ufffd"}),
+            (b'{"act\\ud800ion": "deny"}', {"act\ufffdion": "deny"}),
+            (b'{"tags": ["a", {"note": "b\\ud800"}]}', {"tags": ["a", {"note": "b\ufffd"}]}),
+            (
+                b'{"action": "Z\xc3\xbcrich \\ud800 \xe6\x97\xa5"}',
+                {"action": "Z\u00fcrich \ufffd \u65e5"},
+            ),
+            (b'{"action": "\\ud83d\\ude00"}', {"action": "\U0001f600"}),
+            (b'{"action": "Z\xc3\xbcrich \xe6\x97\xa5"}', {"action": "Z\u00fcrich \u65e5"}),
+            (b'{"action": "a\\\\ud800"}', {"action": "a\\ud800"}),
+        ],
+        ids=[
+            "upper-case-escape",
+            "low-surrogate",
+            "last-surrogate",
+            "last-high-surrogate-alone",
+            "in-a-key",
+            "nested",
+            "beside-other-non-ascii",
+            "pair-only",
+            "non-ascii-only",
+            "escaped-backslash-only",
+        ],
+    )
+    async def test_a_log_row(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        unmasked: MCPServer,
+        row: bytes,
+        expected: dict[str, Any],
+    ) -> None:
+        monkeypatch.setattr(server_module, "faz_client", _client(row=row))
+
+        out = await _call(unmasked, "query_logs", {"time_range": WINDOW, "fields": ["*"]})
+
+        assert out["status"] == "success", out
+        assert out["logs"] == [expected]
+
+    @pytest.mark.parametrize(
+        ("encoding", "headers"),
+        [
+            ("utf-16", {}),
+            ("utf-16-le", {"content-type": "application/json; charset=utf-16-le"}),
+            ("utf-8", {"content-type": "application/json"}),
+            ("utf-8", {"content-type": "application/json; charset=utf-8"}),
+        ],
+        ids=["utf-16-by-its-bytes", "utf-16-declared", "json-content-type", "utf-8-declared"],
+    )
+    async def test_a_reply_in_each_encoding_requests_reads(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        unmasked: MCPServer,
+        encoding: str,
+        headers: dict[str, str],
+    ) -> None:
+        """``requests`` picks the decoding: the declared charset, or UTF-8,
+        UTF-16 or UTF-32 by the first bytes. The escape is found in what was
+        parsed, so in a UTF-16 reply too, whose bytes do not hold the escape
+        as ASCII."""
+        page = '{"result": {"percentage": 100, "return-lines": 1, "total-count": 1, '
+        page += '"data": [{"action": "deny\\ud800"}]}}'
+        sent = page.encode(encoding)
+        assert (b"\\ud800" in sent) == (encoding == "utf-8")
+        client = _client(replace={"/logview/adom/root/logsearch/4242": sent}, headers=headers)
+        monkeypatch.setattr(server_module, "faz_client", client)
+
+        out = await _call(unmasked, "query_logs", {"time_range": WINDOW, "fields": ["action"]})
+
+        assert out["status"] == "success", out
+        assert out["logs"] == [{"action": "deny\ufffd"}]
+
+
+class _JsonThatRecordsDumps:
+    """The ``json`` module as the client sees it, keeping what it writes out."""
+
+    def __init__(self) -> None:
+        self.written: list[Any] = []
+
+    def dumps(self, obj: Any, **kwargs: Any) -> str:
+        self.written.append(obj)
+        return json.dumps(obj, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(json, name)
+
+
+class TestTheReplyIsNotWrittenOutToBeChecked:
+    """The check wrote the whole parsed reply out as JSON text and searched
+    that, on every reply: a second pass over each log page, which on a
+    synthetic page took two to three times the parse. It now reads the keys
+    and strings where they are."""
+
+    @pytest.mark.parametrize(
+        ("tool", "args"),
+        [
+            ("query_logs", {"time_range": WINDOW}),
+            ("get_system_status", {}),
+        ],
+        ids=["raw-path", "pyfmg-path"],
+    )
+    @pytest.mark.parametrize("dirty", [False, True], ids=["clean", "lone-surrogate"])
+    async def test_the_client_writes_out_only_its_requests(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        unmasked: MCPServer,
+        tool: str,
+        args: dict[str, Any],
+        dirty: bool,
+    ) -> None:
+        tail = b"\\ud800" if dirty else b""
+        client = _client(
+            status=b'{"Version": "v7.6.5", "Platform Type": "FAZVM64' + tail + b'"}',
+            row=b'{"srcip": "192.0.2.10", "action": "deny' + tail + b'"}',
+        )
+        monkeypatch.setattr(server_module, "faz_client", client)
+        recorder = _JsonThatRecordsDumps()
+        monkeypatch.setattr(client_module, "json", recorder)
+
+        out = await _call(unmasked, tool, args)
+
+        assert out["status"] == "success", out
+        assert ("\ufffd" in json.dumps(out, ensure_ascii=False)) == dirty
+        assert [obj for obj in recorder.written if "jsonrpc" not in obj] == []
