@@ -7,6 +7,10 @@ the token text and not about the value.
 
 A ``device`` argument that is a token and does not open went out as the device
 name, while the same value in a filter was refused.
+
+A domain or email token inside a longer filter value was not resolved, since
+nothing tells where such a token starts in a text, and FortiAnalyzer was asked
+about the token text.
 """
 
 import json
@@ -27,6 +31,16 @@ RANGE = "2024-01-01 00:00:00|2024-01-02 00:00:00"
 #: ``bad.example.com`` and ``alice@example.org`` as KEY masks them.
 DOMAIN = "ud0plamd40y6sln.2a85.masked.invalid"
 EMAIL = "xbnx.@fnsi569_5.0.2a85.masked.invalid"
+#: ``bad.example.com`` as another key masks it; it does not open here.
+OTHER_KEY_DOMAIN = "cvrc3.scrpog9o4.25d8.masked.invalid"
+#: Tokens under KEY whose real value itself holds the shape a domain token
+#: ends in: ``foo.beef.masked.invalid`` as a domain, ``x.beef.masked.invalid``
+#: as a host name, ``/x.beef.masked.invalid/a`` as the tail of a URL, and
+#: ``x.beef.masked`` as a host name, which a typed ``.invalid`` completes.
+DOMAIN_HOLDING_THE_SHAPE = "~_91f3zkvpc4on8aje0f-83.2a85.masked.invalid"
+HOST_HOLDING_THE_SHAPE = "host-2a85-tc1qm9_~next9iba5m_82-ba53bf2d"
+URL_TAIL_HOLDING_THE_SHAPE = "url-2a85-n~nca.cyo3pn_x_ffwrgegrn_j0gsj9z4i5rqn.7-0394d810"
+HOST_HOLDING_PART_OF_IT = "host-2a85-tuohotmr50xnk-7a1c872e"
 #: A token of each suffix kind, with the log field that carries it.
 SUFFIX_TOKENS = pytest.mark.parametrize(
     ("field", "token"), [("qname", DOMAIN), ("sender", EMAIL)], ids=["domain", "email"]
@@ -53,6 +67,21 @@ NOT_OPENING = {
 NOT_OPENING_VALUES = pytest.mark.parametrize("value", NOT_OPENING.values(), ids=NOT_OPENING.keys())
 DEVICE_REFUSAL = "the device argument has the shape of a masking token and did not resolve"
 FILTER_REFUSAL = "a filter value has the shape of a masking token and did not resolve"
+INSIDE_VALUE_REFUSAL = "a domain or email masking token stands inside a longer filter value"
+#: Other tools that take a raw ``filter`` or structured ``filters``, each
+#: with arguments that reach the client on a fake one.
+FILTER_TOOLS = (
+    "get_alerts",
+    "get_alert_count",
+    "get_incidents",
+    "get_incident_count",
+    "get_endpoint_stats",
+    "get_linked_indicators",
+    "run_fortiview",
+    "get_fortiview_data",
+    "search_log_file",
+    "list_tasks",
+)
 
 skip_if_dynamic_mode = pytest.mark.skipif(
     os.environ.get("FAZ_TOOL_MODE") == "dynamic",
@@ -79,6 +108,9 @@ class Recorder:
             self.calls.append((name, kwargs))
             if name == "get_system_timezone":
                 return None
+            if name == "get_logstats":
+                # One device with logs, so a raw log file search goes on.
+                return {"data": {"devs": [{"devid": "FGT60F0000000001", "devname": "fw-edge-02"}]}}
             return {
                 "data": [],
                 "status": {"code": 0, "message": "OK"},
@@ -91,7 +123,7 @@ class Recorder:
 
 
 def _serve(monkeypatch: pytest.MonkeyPatch, *, v1_open: bool) -> dict[str, Any]:
-    """Three real read-only tools behind ``install_masking``, on a fake client."""
+    """Real read-only tools behind ``install_masking``, on a fake client."""
     from mcp.server.mcpserver import MCPServer
 
     import fortianalyzer_mcp.server as server_module
@@ -105,7 +137,7 @@ def _serve(monkeypatch: pytest.MonkeyPatch, *, v1_open: bool) -> dict[str, Any]:
     install_masking(mcp)
     tools = {}
     for tool in server_module.mcp._tool_manager.list_tools():
-        if tool.name in ("query_logs", "get_device_info", "run_fortiview"):
+        if tool.name in ("query_logs", "get_device_info", *FILTER_TOOLS):
             tools[tool.name] = mcp.tool(annotations=tool.annotations)(tool.fn)
     client = Recorder()
     monkeypatch.setattr(server_module, "faz_client", client)
@@ -132,6 +164,11 @@ def served_v1_open(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
 def _devices_sent(client: Recorder) -> list[Any]:
     """The ``device`` of every log search the tool started."""
     return [kwargs.get("device") for name, kwargs in client.calls if name == "logsearch_start"]
+
+
+def _filters_sent(client: Recorder) -> list[Any]:
+    """The ``filter`` of every log search the tool started."""
+    return [kwargs.get("filter") for name, kwargs in client.calls if name == "logsearch_start"]
 
 
 def _is_refusal(result: dict[str, Any], message: str, value: str) -> bool:
@@ -376,4 +413,317 @@ class TestADeviceArgumentThatDoesNotOpen:
         )
 
         assert _is_refusal(result, FILTER_REFUSAL, value), result
+        assert served["client"].calls == []
+
+
+#: Raw filters, each with a domain or email token in a longer value.
+INSIDE_VALUE_FILTERS = {
+    "like, in the middle": f'msg like "%query {DOMAIN} blocked%"',
+    "==, in the middle": f'msg=="query {DOMAIN} blocked"',
+    "!=, in the middle": f'msg!="query {DOMAIN} blocked"',
+    "like, at the start": f'msg like "%{DOMAIN} blocked%"',
+    "==, at the start": f'msg=="{DOMAIN} blocked"',
+    "!=, at the start": f'msg!="{DOMAIN} blocked"',
+    "email, like, in the middle": f'msg like "%mail from {EMAIL} rejected%"',
+    "email, ==, in the middle": f'msg=="mail from {EMAIL} rejected"',
+    "email, !=, at the start": f'msg!="{EMAIL} rejected"',
+    "upper-cased, in the middle": f'msg!="query {DOMAIN.upper()} blocked"',
+    "a segment of a URL path": f'url=="https://www.example.net/{DOMAIN}/a"',
+    "a segment of a URL path, like": f'url like "%www.example.net/{DOMAIN}/a%"',
+    "another key's token, like": f'msg like "%query {OTHER_KEY_DOMAIN} blocked%"',
+    "another key's token, ==": f'msg=="query {OTHER_KEY_DOMAIN} blocked"',
+    "another key's token, !=": f'msg!="query {OTHER_KEY_DOMAIN} blocked"',
+    "text of that shape with another four-hex label": 'msg=="see abc.beef.masked.invalid now"',
+}
+#: The same as structured conditions.
+INSIDE_VALUE_CONDITIONS = {
+    "contains": ("msg", "contains", f"query {DOMAIN} blocked"),
+    "eq": ("msg", "eq", f"query {DOMAIN} blocked"),
+    "ne": ("msg", "ne", f"query {DOMAIN} blocked"),
+    "email, ne, at the start": ("msg", "ne", f"{EMAIL} rejected"),
+    "eq, a segment of a URL path": ("url", "eq", f"https://www.example.net/{DOMAIN}/a"),
+    "another key's token, contains": ("msg", "contains", f"query {OTHER_KEY_DOMAIN} blocked"),
+    "another key's token, ne": ("msg", "ne", f"query {OTHER_KEY_DOMAIN} blocked"),
+    "another key's token, in": ("msg", "in", [f"query {OTHER_KEY_DOMAIN} blocked", "other text"]),
+    "not_contains": ("msg", "not_contains", f"query {DOMAIN} blocked"),
+    "in, the second member": ("msg", "in", ["other text", f"query {DOMAIN} blocked"]),
+}
+#: Each other tool that takes a filter, with that value in it.
+FILTER_TOOL_ARGUMENTS: dict[str, dict[str, Any]] = {
+    "get_alerts": {"filter": f'subject!="query {DOMAIN} blocked"'},
+    "get_alert_count": {"filter": f'subject!="query {DOMAIN} blocked"'},
+    "get_incidents": {"filter": f'name!="query {DOMAIN} blocked"'},
+    "get_incident_count": {"filter": f'name!="query {DOMAIN} blocked"'},
+    "get_endpoint_stats": {"filter": f'category!="query {DOMAIN} blocked"'},
+    "get_linked_indicators": {"alert_id": "1", "filter": f'value!="query {DOMAIN} blocked"'},
+    "run_fortiview": {"view_name": "top-sources", "filter": f'msg!="query {DOMAIN} blocked"'},
+    "get_fortiview_data": {
+        "view_name": "top-sources",
+        "filter": f'msg!="query {DOMAIN} blocked"',
+    },
+    "search_log_file": {
+        "device": "fw-edge-02",
+        "filters": [FilterCondition(field="msg", op="ne", value=f"query {DOMAIN} blocked")],
+    },
+    "list_tasks": {
+        "filters": [FilterCondition(field="title", op="eq", value=f"query {DOMAIN} blocked")]
+    },
+}
+
+
+@skip_if_dynamic_mode
+class TestADomainOrEmailTokenInsideALongerValue:
+    @pytest.mark.parametrize(
+        "expression", INSIDE_VALUE_FILTERS.values(), ids=INSIDE_VALUE_FILTERS.keys()
+    )
+    async def test_a_raw_filter_is_refused_and_nothing_is_sent(
+        self, served: dict[str, Any], expression: str
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, filter=expression)
+
+        assert _is_refusal(result, INSIDE_VALUE_REFUSAL, "masked.invalid"), result
+        assert "masked.invalid" not in json.dumps(result).lower()
+        assert served["client"].calls == []
+
+    @pytest.mark.parametrize(
+        ("field", "op", "value"),
+        INSIDE_VALUE_CONDITIONS.values(),
+        ids=INSIDE_VALUE_CONDITIONS.keys(),
+    )
+    async def test_a_structured_condition_is_refused_and_nothing_is_sent(
+        self, served: dict[str, Any], field: str, op: str, value: Any
+    ) -> None:
+        result = await served["tools"]["query_logs"](
+            time_range=RANGE, filters=[FilterCondition(field=field, op=op, value=value)]
+        )
+
+        assert _is_refusal(result, INSIDE_VALUE_REFUSAL, "masked.invalid"), result
+        assert "masked.invalid" not in json.dumps(result).lower()
+        assert served["client"].calls == []
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            f'msg!="{HOST} asked for {DOMAIN} today"',
+            f'url!="https://{DOMAIN}/{DOMAIN}/a"',
+        ],
+        ids=["a host token opens beside it", "the URL host opens, the path keeps one"],
+    )
+    async def test_it_is_refused_when_another_token_in_the_value_opens(
+        self, served: dict[str, Any], expression: str
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, filter=expression)
+
+        assert _is_refusal(result, INSIDE_VALUE_REFUSAL, DOMAIN), result
+        assert "fw-core-01" not in json.dumps(result)
+        assert "bad.example.com" not in json.dumps(result)
+        assert served["client"].calls == []
+
+    @pytest.mark.parametrize("tool", FILTER_TOOLS)
+    async def test_the_other_tools_that_take_a_filter_refuse_it(
+        self, served: dict[str, Any], tool: str
+    ) -> None:
+        result = await served["tools"][tool](**FILTER_TOOL_ARGUMENTS[tool])
+
+        assert _is_refusal(result, INSIDE_VALUE_REFUSAL, DOMAIN), result
+        assert served["client"].calls == []
+
+    async def test_the_refusal_says_how_to_write_the_filter(self, served: dict[str, Any]) -> None:
+        result = await served["tools"]["query_logs"](
+            time_range=RANGE, filter=f'msg!="query {DOMAIN} blocked"'
+        )
+
+        assert (
+            "give the token on its own as the value, or as the only thing between the outer % "
+            "of a like pattern" in result["message"]
+        )
+
+    async def test_at_the_end_of_the_text_it_keeps_the_refusal_it_had(
+        self, served: dict[str, Any]
+    ) -> None:
+        result = await served["tools"]["query_logs"](
+            time_range=RANGE, filter=f'msg!="query for {DOMAIN}"'
+        )
+
+        assert _is_refusal(result, FILTER_REFUSAL, DOMAIN), result
+        assert served["client"].calls == []
+
+
+@skip_if_dynamic_mode
+class TestWhereADomainOrEmailTokenStillOpens:
+    @pytest.mark.parametrize(
+        ("arguments", "sent"),
+        [
+            ({"filter": f'qname=="{DOMAIN}"'}, 'qname=="bad.example.com"'),
+            ({"filter": f'sender=="{EMAIL}"'}, 'sender=="alice@example.org"'),
+            ({"filter": f'msg=="{DOMAIN}"'}, 'msg=="bad.example.com"'),
+            ({"filter": f'msg like "%{DOMAIN}%"'}, 'msg like "%bad.example.com%"'),
+            ({"filter": f'msg like "%{EMAIL}%"'}, 'msg like "%alice@example.org%"'),
+            (
+                {"filters": [FilterCondition(field="msg", op="contains", value=DOMAIN)]},
+                'msg like "%bad.example.com%"',
+            ),
+            ({"filter": f'qname=="{DOMAIN}:443"'}, 'qname=="bad.example.com:443"'),
+            ({"filter": f'msg=="{DOMAIN}:443"'}, 'msg=="bad.example.com:443"'),
+            ({"filter": f'url!="https://{DOMAIN}/a"'}, 'url!="https://bad.example.com/a"'),
+            ({"filter": f'msg!="query {HOST} blocked"'}, 'msg!="query fw-core-01 blocked"'),
+        ],
+        ids=[
+            "domain, the whole value",
+            "email, the whole value",
+            "domain, all of a text field",
+            "domain, alone between the % of like",
+            "email, alone between the % of like",
+            "domain, alone in a contains condition",
+            "domain with a port",
+            "domain with a port, in a text field",
+            "domain as the host of a URL",
+            "a host token inside a text",
+        ],
+    )
+    async def test_it_opens_as_before(
+        self, served: dict[str, Any], arguments: dict[str, Any], sent: str
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, **arguments)
+
+        assert result["status"] == "success", result
+        assert _filters_sent(served["client"]) == [sent]
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            'msg=="query www.example.com blocked"',
+            'msg=="mail from alice@example.org rejected"',
+            'msg=="see host.example.invalid"',
+            'msg=="see abc.2a85.example.com now"',
+            'msg=="see abc.2a85.masked now"',
+            'msg=="see 2a85.masked.invalid now"',
+            'msg=="see abc.2a85f.masked.invalid now"',
+            'msg=="see abc.2a85.maskedxinvalid now"',
+            'url=="https://www.example.net/a/b?x=1"',
+        ],
+        ids=[
+            "a host name",
+            "an email address",
+            "a name under .invalid",
+            "the key id as a label, another suffix",
+            "the key id, then masked without invalid",
+            "the key id and the suffix with no dot before them",
+            "a label of five hex digits before the suffix",
+            "the suffix with another character in place of its dot",
+            "a URL",
+        ],
+    )
+    async def test_text_with_no_token_in_it_is_sent_as_written(
+        self, served: dict[str, Any], expression: str
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, filter=expression)
+
+        assert result["status"] == "success", result
+        assert _filters_sent(served["client"]) == [expression]
+
+
+@skip_if_dynamic_mode
+class TestATokenThatOpensIsNotJudgedByWhatItOpensTo:
+    """Only what the caller typed and resolution left in place is checked."""
+
+    @pytest.mark.parametrize(
+        ("arguments", "sent"),
+        [
+            (
+                {"filter": f'qname=="{DOMAIN_HOLDING_THE_SHAPE}"'},
+                'qname=="foo.beef.masked.invalid"',
+            ),
+            (
+                {"filter": f'qname!="{DOMAIN_HOLDING_THE_SHAPE}"'},
+                'qname!="foo.beef.masked.invalid"',
+            ),
+            (
+                {"filter": f'msg like "%{DOMAIN_HOLDING_THE_SHAPE}%"'},
+                'msg like "%foo.beef.masked.invalid%"',
+            ),
+            (
+                {
+                    "filters": [
+                        FilterCondition(field="qname", op="eq", value=DOMAIN_HOLDING_THE_SHAPE)
+                    ]
+                },
+                "qname==foo.beef.masked.invalid",
+            ),
+            (
+                {
+                    "filters": [
+                        FilterCondition(field="msg", op="contains", value=DOMAIN_HOLDING_THE_SHAPE)
+                    ]
+                },
+                'msg like "%foo.beef.masked.invalid%"',
+            ),
+            (
+                {"filter": f'msg!="query {HOST_HOLDING_THE_SHAPE} blocked"'},
+                'msg!="query x.beef.masked.invalid blocked"',
+            ),
+            (
+                {"filter": f'url!="https://{DOMAIN_HOLDING_THE_SHAPE}/a"'},
+                'url!="https://foo.beef.masked.invalid/a"',
+            ),
+            (
+                {"filter": f'url!="https://www.example.net/{URL_TAIL_HOLDING_THE_SHAPE}"'},
+                'url!="https://www.example.net/x.beef.masked.invalid/a"',
+            ),
+        ],
+        ids=[
+            "domain, raw ==",
+            "domain, raw !=",
+            "domain, alone between the % of like",
+            "domain, structured eq",
+            "domain, structured contains",
+            "host token inside a text",
+            "domain as the host of a URL",
+            "the tail of a URL",
+        ],
+    )
+    async def test_it_is_sent_with_the_value_it_stands_for(
+        self, served: dict[str, Any], arguments: dict[str, Any], sent: str
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, **arguments)
+
+        assert result["status"] == "success", result
+        assert _filters_sent(served["client"]) == [sent]
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"filter": f'url!="https://{DOMAIN_HOLDING_THE_SHAPE}/{DOMAIN}/a"'},
+            {"filter": f'msg!="{HOST_HOLDING_THE_SHAPE} asked for {DOMAIN} today"'},
+            {
+                "filters": [
+                    FilterCondition(
+                        field="msg",
+                        op="in",
+                        value=[DOMAIN_HOLDING_THE_SHAPE, f"query {DOMAIN} blocked"],
+                    )
+                ]
+            },
+            {"filter": f'msg=="see {HOST_HOLDING_PART_OF_IT}.invalid now"'},
+            {
+                "filter": (
+                    f'url!="https://see.beef.masked.invalid.example.com/{URL_TAIL_HOLDING_THE_SHAPE}"'
+                )
+            },
+        ],
+        ids=[
+            "as the URL host, a domain token left in the path",
+            "a host token inside a text, a domain token left beside it",
+            "one in member, a domain token left in the other",
+            "the shape completed by the text after the value",
+            "typed in the URL host, the URL tail opens",
+        ],
+    )
+    async def test_a_token_left_beside_it_is_still_refused(
+        self, served: dict[str, Any], arguments: dict[str, Any]
+    ) -> None:
+        result = await served["tools"]["query_logs"](time_range=RANGE, **arguments)
+
+        assert _is_refusal(result, INSIDE_VALUE_REFUSAL, "masked.invalid"), result
+        assert "beef" not in json.dumps(result)
         assert served["client"].calls == []

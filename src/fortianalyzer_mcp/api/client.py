@@ -38,6 +38,27 @@ API_VERSION = 3
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
+def _holds_surrogate(reply: Any) -> bool:
+    """Whether a key or a string of ``reply`` holds a surrogate.
+
+    Read in place: writing the reply out as JSON text to search that was a
+    second pass over every log page. A string of ASCII only holds none and is
+    not searched.
+    """
+    pending = [reply]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            if not value.isascii() and _SURROGATE_RE.search(value):
+                return True
+        elif isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
+
+
 def _without_lone_surrogates(reply: Any) -> Any:
     """``reply`` with each lone surrogate in its keys and strings made U+FFFD.
 
@@ -46,9 +67,7 @@ def _without_lone_surrogates(reply: Any) -> Any:
     tool's result failed in the MCP encoder after the tool had returned, with
     masking on or off. A reply without one is returned as it is.
     """
-    if not isinstance(reply, dict | list | str) or not _SURROGATE_RE.search(
-        json.dumps(reply, ensure_ascii=False)
-    ):
+    if not _holds_surrogate(reply):
         return reply
 
     def replaced(value: Any) -> Any:
@@ -1061,8 +1080,11 @@ class FortiAnalyzerClient:
             logger.error(f"Invalid JSON response: {response.text[:500]}")
             raise APIError(f"Invalid JSON response: {e}") from e
 
-        # Debug logging - show what we received (with sensitive data masked)
-        logger.debug(f"API Response: {sanitize_json_for_logging(result, indent=2)[:2000]}")
+        # Debug logging - show what we received (with sensitive data masked).
+        # The text is the whole reply written out, so it is built only when
+        # it is logged.
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"API Response: {sanitize_json_for_logging(result, indent=2)[:2000]}")
 
         # A JSON-RPC answer to one request is an object. The checks below are
         # membership tests, which on a list read its items: [] passed as the
