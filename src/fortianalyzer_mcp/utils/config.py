@@ -19,13 +19,20 @@ _MAX_LOG_RECORD_LENGTH = 16_384
 
 
 def _escape_non_printable(text: str) -> str:
-    """Render control and other non-printable characters as visible escapes."""
+    """Render control and other non-printable characters as visible escapes.
+
+    A backslash of the text is written as ``\\\\``. In the result, ``\\\\`` is
+    a backslash of the text and every other backslash starts an escape
+    written here, so reading the escapes gives the text back.
+    """
     escaped: list[str] = []
     for character in text:
         if character == "\r":
             escaped.append(r"\r")
         elif character == "\n":
             escaped.append(r"\n")
+        elif character == "\\":
+            escaped.append(r"\\")
         elif character.isprintable():
             escaped.append(character)
         else:
