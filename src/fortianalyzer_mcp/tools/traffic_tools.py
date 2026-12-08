@@ -28,7 +28,7 @@ from fortianalyzer_mcp.tools.log_tools import (
     _clamp_limit,
     _run_logsearch_page,
 )
-from fortianalyzer_mcp.utils.log_clock import resolve_time_window
+from fortianalyzer_mcp.utils.log_clock import resolve_time_window, window_ahead_warning
 from fortianalyzer_mcp.utils.responses import error_response
 from fortianalyzer_mcp.utils.time_range import (
     parse_time_range,
@@ -512,7 +512,9 @@ async def analyze_policy_traffic(
         `total_hit_source`, `observed_hits`, `slices_scanned`,
         `truncated_slices`, `log_limit_per_slice`, `recommendation`), the
         echoed `filter`, and `query_time_seconds` / `adom` / `time_range` /
-        `timezone` audit metadata at the top level. A policy whose query
+        `timezone` audit metadata at the top level, and `warnings`, which
+        names a window that ends ahead of the clock or one not anchored on
+        the logs of a device given by name. A policy whose query
         failed reports `error`/`message` instead of `breakdowns`.
 
     Example:
@@ -605,6 +607,7 @@ async def analyze_policy_traffic(
             )
         window = resolved.time_range
         tz_name = resolved.timezone
+        ahead = window_ahead_warning(resolved.clock_skew_seconds, tz_name)
 
         start = time.monotonic()
         query_tasks = [
@@ -672,6 +675,7 @@ async def analyze_policy_traffic(
             "timezone": tz_name,
             "time_basis_source": resolved.time_basis_source,
             "clock_skew_seconds": resolved.clock_skew_seconds,
+            "warnings": [w for w in (ahead, resolved.warning) if w is not None],
             "results": per_policy,
             "query_time_seconds": round(elapsed, 2),
         }

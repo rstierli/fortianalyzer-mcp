@@ -48,6 +48,18 @@ _ANCHOR_TIME_KEYS = frozenset(
 _MAX_ANCHOR_FUTURE = timedelta(days=2)
 _MAX_ANCHOR_PAST = timedelta(days=400)
 
+# An anchor ahead of the clock is still accepted, but a window that ends more
+# than this past the clock is reported (#204). Clocks kept by NTP agree far
+# closer than a minute.
+_AHEAD_WARNING_SECONDS = 60
+
+# Names no device: the caller's text can be a masking token or an identifier.
+_UNSCOPED_NAME_WARNING = (
+    "No serial was found in logstats for the device name, so the relative window is not "
+    "anchored on that device's log files and falls back to logstats or the clock. Pass "
+    "the device's serial to anchor it on its log files."
+)
+
 
 @dataclass(frozen=True)
 class AnchorResult:
@@ -60,8 +72,9 @@ class AnchorResult:
     anchor: datetime  # naive, FAZ-local "now" to end relative windows on
     source: str  # logfiles_state | logstats | faz_tz | naive
     timezone: str  # FAZ system tz name, or "unknown"
-    clock_skew_seconds: int | None  # anchor - faz_now, when measurable
+    clock_skew_seconds: int | None  # anchor - faz_now as instants, when measurable
     zone: ZoneInfo | None = None  # the FAZ system tz itself, when known
+    warning: str | None = None  # a device name the probe could not scope (#204)
 
 
 @dataclass(frozen=True)
@@ -72,6 +85,7 @@ class TimeWindow:
     timezone: str
     time_basis_source: str
     clock_skew_seconds: int | None
+    warning: str | None = None
 
 
 def _device_to_devid(device: str | None) -> str | None:
@@ -84,16 +98,48 @@ def _device_to_devid(device: str | None) -> str | None:
     return filt[0].get("devid")
 
 
+def _device_name(device: str | None) -> str | None:
+    """The name of a device given by name, without a ``[vdom]`` suffix, else None."""
+    devname = build_device_filter(device)[0].get("devname") if device else None
+    return devname.split("[", 1)[0] if devname else None
+
+
+async def _serials_of(client: Any, adom: str, name: str) -> list[str]:
+    """The serials a device name logs under.
+
+    Read from ``logstats`` the way ``search_log_file`` reads them:
+    ``data.devs[]`` with ``devid`` and ``devname``, measured on 8.0.2 for
+    standalone devices. That an HA pair lists one entry per member, so that
+    a name has several serials, is assumed.
+    """
+    stats = await client.get_logstats(adom=adom)
+    data = stats.get("data") if isinstance(stats, dict) else None
+    devices = data.get("devs") if isinstance(data, dict) else None
+    return sorted(
+        {
+            str(d["devid"])
+            for d in devices or []
+            if isinstance(d, dict) and d.get("devname") == name and d.get("devid")
+        }
+    )
+
+
 def _coerce_anchor_dt(value: Any, faz_tz: ZoneInfo | None) -> datetime | None:
     """Coerce one field value to a naive FAZ-local datetime, or None.
 
-    Accepts epoch seconds (int or digit string, converted through ``faz_tz``) and
-    naive ``"YYYY-MM-DD HH:MM:SS"`` strings (already FAZ-local). Anything else,
-    or a non-positive epoch, yields ``None``.
+    Accepts epoch seconds (int or ASCII digit string, converted through
+    ``faz_tz``) and naive ``"YYYY-MM-DD HH:MM:SS"`` strings (already
+    FAZ-local). Anything else, or a non-positive epoch, yields ``None``.
     """
     if isinstance(value, bool):
         return None
-    if isinstance(value, int) or (isinstance(value, str) and value.strip().isdigit()):
+    text = value.strip() if isinstance(value, str) else None
+    # isdigit() also passes digits int() cannot read, such as a superscript,
+    # and int() refuses more than 4300 digits. An epoch is ASCII digits, at
+    # most 12 of them before the year 10000 (#204).
+    if isinstance(value, int) or (
+        text is not None and text.isascii() and text.isdigit() and len(text) <= 12
+    ):
         epoch = int(value)
         if epoch <= 0:
             return None
@@ -106,10 +152,28 @@ def _coerce_anchor_dt(value: Any, faz_tz: ZoneInfo | None) -> datetime | None:
         return aware.replace(tzinfo=None)
     if isinstance(value, str):
         try:
-            return datetime.strptime(value.strip(), _TIMESTAMP_FMT)
-        except ValueError:
+            local = datetime.strptime(value.strip(), _TIMESTAMP_FMT)
+            # A time the zone cannot place, such as 0001-01-01 east of UTC,
+            # names no instant to compare with the others (#204).
+            _instant(local, faz_tz)
+        except (ValueError, OverflowError):
             return None
+        return local
     return None
+
+
+def _instant(value: datetime, faz_tz: ZoneInfo | None) -> datetime:
+    """The instant a naive FAZ-local time names, as UTC; unchanged with no zone.
+
+    Two wall-clock times differ by the shift across a daylight saving change,
+    and aware times that share a tzinfo still compare as wall clock, so both
+    sides go to UTC (#204). A time from an epoch keeps the fold that marks
+    the second pass of a repeated hour. A local time string has fold 0, so in
+    the repeated hour it is read as the first pass, the earlier instant.
+    """
+    if faz_tz is None:
+        return value
+    return value.replace(tzinfo=faz_tz).astimezone(UTC)
 
 
 def _extract_latest_anchor(obj: Any, faz_tz: ZoneInfo | None) -> datetime | None:
@@ -128,7 +192,9 @@ def _extract_latest_anchor(obj: Any, faz_tz: ZoneInfo | None) -> datetime | None
                 normalized = str(key).replace("-", "").replace("_", "").lower()
                 if normalized in _ANCHOR_TIME_KEYS:
                     candidate = _coerce_anchor_dt(val, faz_tz)
-                    if candidate is not None and (best is None or candidate > best):
+                    if candidate is not None and (
+                        best is None or _instant(candidate, faz_tz) > _instant(best, faz_tz)
+                    ):
                         best = candidate
         elif isinstance(cur, list):
             stack.extend(cur)
@@ -138,6 +204,29 @@ def _extract_latest_anchor(obj: Any, faz_tz: ZoneInfo | None) -> datetime | None
 def _is_plausible(anchor: datetime, faz_now: datetime) -> bool:
     """Reject anchors that are implausibly stale or in the future."""
     return (faz_now - _MAX_ANCHOR_PAST) <= anchor <= (faz_now + _MAX_ANCHOR_FUTURE)
+
+
+def window_ahead_warning(clock_skew_seconds: int | None, timezone: str) -> str | None:
+    """The advisory for a relative window that ends ahead of the clock, or None.
+
+    ``clock_skew_seconds`` is the anchor minus this server's clock read in the
+    FortiAnalyzer timezone, both as instants; nothing here reads the
+    appliance's own clock.
+    With the timezone unknown the anchor is naive UTC and the clock is local
+    time, so the difference is this server's UTC offset and says nothing.
+    """
+    if timezone == "unknown":
+        return None
+    if clock_skew_seconds is None or clock_skew_seconds <= _AHEAD_WARNING_SECONDS:
+        return None
+    return (
+        f"The window ends {clock_skew_seconds} s after this server's clock, read in the "
+        "FortiAnalyzer timezone. A relative window ends at the newest log time "
+        "FortiAnalyzer reports, and one is that far ahead, as from a device whose clock "
+        "is ahead. Logs written on time fall only in the part of the window before the "
+        "clock, and outside it when the lead is longer than the window. Pass time_range "
+        "as 'start|end' to set the window yourself."
+    )
 
 
 async def detect_logview_anchor(
@@ -163,29 +252,46 @@ async def detect_logview_anchor(
     else:
         faz_now = datetime.now()
 
+    # Without a devid, logfiles/state answers for every device (measured on
+    # 7.6.8 and 8.0.2, #204), so a device given by name is probed by the
+    # serials it logs under, and not at all when none is found.
+    name = _device_name(device)
+    serials: list[str] = []
+    if name is not None:
+        try:
+            serials = await _serials_of(client, adom, name)
+        except Exception as exc:
+            logger.debug(f"Device name lookup failed during clock detection: {exc}")
+    warning = _UNSCOPED_NAME_WARNING if name is not None and not serials else None
+
+    async def logfiles_state() -> Any:
+        if name is None:
+            return await client.get_logfiles_state(adom=adom, devid=_device_to_devid(device))
+        return [await client.get_logfiles_state(adom=adom, devid=s) for s in serials]
+
     probes: tuple[tuple[str, Any], ...] = (
-        (
-            "logfiles_state",
-            lambda: client.get_logfiles_state(adom=adom, devid=_device_to_devid(device)),
-        ),
+        ("logfiles_state", logfiles_state),
         (
             "logstats",
             lambda: client.get_logstats(adom=adom, device=build_device_filter(device)),
         ),
     )
     for source, call in probes:
+        # A reply the probe cannot read counts as the probe being unavailable,
+        # so a clock probe never fails the query (#204).
         try:
             resp = await call()
+            anchor = _extract_latest_anchor(resp, faz_tz)
         except Exception as exc:
             logger.debug(f"Clock probe {source} unavailable: {exc}")
             continue
-        anchor = _extract_latest_anchor(resp, faz_tz)
         if anchor is None:
             continue
-        if not _is_plausible(anchor, faz_now):
+        # The bound is real time, like the skew below (#204).
+        if not _is_plausible(_instant(anchor, faz_tz), _instant(faz_now, faz_tz)):
             logger.debug(f"Clock probe {source} anchor {anchor} implausible; skipping")
             continue
-        skew = int((anchor - faz_now).total_seconds())
+        skew = int((_instant(anchor, faz_tz) - _instant(faz_now, faz_tz)).total_seconds())
         logger.info(f"LogView clock anchored via {source}: {anchor} (skew {skew}s)")
         return AnchorResult(
             anchor=anchor,
@@ -193,6 +299,7 @@ async def detect_logview_anchor(
             timezone=tz_name,
             clock_skew_seconds=skew,
             zone=faz_tz,
+            warning=warning,
         )
 
     if faz_tz is not None:
@@ -202,8 +309,11 @@ async def detect_logview_anchor(
             timezone=tz_name,
             clock_skew_seconds=0,
             zone=faz_tz,
+            warning=warning,
         )
-    return AnchorResult(anchor=faz_now, source="naive", timezone=tz_name, clock_skew_seconds=None)
+    return AnchorResult(
+        anchor=faz_now, source="naive", timezone=tz_name, clock_skew_seconds=None, warning=warning
+    )
 
 
 async def resolve_time_window(
@@ -248,4 +358,5 @@ async def resolve_time_window(
         timezone=anchor.timezone,
         time_basis_source=anchor.source,
         clock_skew_seconds=anchor.clock_skew_seconds,
+        warning=anchor.warning,
     )

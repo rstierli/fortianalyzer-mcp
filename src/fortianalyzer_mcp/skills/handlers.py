@@ -855,13 +855,15 @@ def _sort_key(timestamp: int | str) -> tuple[int, float, str]:
 
     Live data mixes epoch ints, epoch-digit strings ("1704067300", from the
     attachment alert snapshots) and FAZ datetime strings ("2026-07-08
-    10:22:41", from an incident's createtime/lastupdate). Comparing those
-    lexicographically puts every epoch string before every datetime string
-    regardless of when the events happened, so both forms are normalized to
-    epoch seconds first. Datetimes are read as FAZ-local wall-clock, which
-    is the same clock the epoch values come from. Anything unparseable sorts
-    last, in stable string order, rather than corrupting the ordering of the
-    entries that are parseable.
+    10:22:41"). Comparing those lexicographically puts every epoch string
+    before every datetime string regardless of when the events happened, so
+    both forms are normalized to epoch seconds first. A datetime string
+    carries no zone and is read in this server process's timezone, not the
+    appliance's, so callers pass an epoch where the record has one: incident
+    and alert times are epochs on 7.6.8 and 8.0.2, and a log row's
+    ``itime_t`` is the epoch of its ``itime`` (#204). Anything unparseable
+    sorts last, in stable string order, rather than corrupting the ordering
+    of the entries that are parseable.
     """
     if isinstance(timestamp, int):
         return (0, float(timestamp), "")
@@ -2620,8 +2622,12 @@ def _as_int(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        # One leading minus at most, and isascii(): isdigit() alone passes
+        # digits int() cannot read (#204, as #187 did for entity ids).
+        digits = value.strip().removeprefix("-")
+        if digits.isascii() and digits.isdigit():
+            return int(value.strip())
     return None
 
 
@@ -3461,7 +3467,12 @@ def _root_cause_chain(triage: TriageResult) -> RootCause | FeatureGap:
         events.append(RootCauseEvent(timestamp=rel_ts, source=src, reference=ref, description=desc))
 
     for row in triage.triggering_logs:
-        row_ts = row.get("itime") or row.get("timestamp") or row.get("eventtime")
+        # itime_t is the epoch of itime, which is a FAZ-local datetime string
+        # (both measured on 7.6.8 and 8.0.2); the epoch needs no timezone to
+        # order against the alert and incident epochs (#204).
+        row_ts = (
+            row.get("itime_t") or row.get("itime") or row.get("timestamp") or row.get("eventtime")
+        )
         if row_ts is None:
             continue
         ref = str(row.get("logid") or row.get("id") or "?")
