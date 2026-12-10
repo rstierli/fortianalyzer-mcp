@@ -208,3 +208,65 @@ class TestLogFormatting:
             assert stream.getvalue() == "ERROR - Request to example.com completed with status 200\n"
         finally:
             handler.close()
+
+    @staticmethod
+    def _console_handler() -> logging.Handler:
+        settings = Settings(
+            FORTIANALYZER_HOST="192.0.2.10",
+            LOG_FORMAT="%(message)s",
+            _env_file=None,
+        )
+        return settings._get_log_handlers()[0]
+
+    def test_a_backslash_is_doubled_so_a_literal_backslash_n_is_not_a_line_break(self) -> None:
+        handler = self._console_handler()
+        message = "FortiAnalyzer wrote \\n here\nand a real line break there"
+
+        try:
+            assert handler.format(self._record(message)) == (
+                r"FortiAnalyzer wrote \\n here\nand a real line break there"
+            )
+        finally:
+            handler.close()
+
+    def test_bidi_controls_are_written_as_escapes(self) -> None:
+        handler = self._console_handler()
+        message = "".join(chr(code) for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A)))
+
+        try:
+            assert handler.format(self._record(message)) == (
+                r"\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+            )
+        finally:
+            handler.close()
+
+    def test_a_reader_gets_the_record_back_by_reading_the_escapes(self) -> None:
+        r"""``\\`` is a backslash; any other backslash starts an escape.
+
+        The escapes are Python's string escapes, so the ``unicode_escape``
+        codec turns a line of ASCII back into the record.
+        """
+        handler = self._console_handler()
+        message = "a\\nb\\\nc\r\td\x1b[0m\x7f\x85\u2028\u202e\U000e0001\\x41\\u2028\\"
+
+        try:
+            rendered = handler.format(self._record(message))
+
+            assert rendered == (
+                r"a\\nb\\\nc\r\x09d\x1b[0m\x7f\x85\u2028\u202e\U000e0001\\x41\\u2028\\"
+            )
+            assert rendered.encode("ascii").decode("unicode_escape") == message
+        finally:
+            handler.close()
+
+    def test_the_record_is_bounded_after_its_backslashes_are_doubled(self) -> None:
+        """The bound counts the escaped line, so a cut can fall inside ``\\\\``."""
+        handler = self._console_handler()
+
+        try:
+            assert handler.format(self._record("\\" * 8_192)) == "\\" * 16_384
+            assert handler.format(self._record("\\" * 8_193)) == (
+                "\\" * (16_384 - len(TRUNCATION_MARK)) + TRUNCATION_MARK
+            )
+        finally:
+            handler.close()
