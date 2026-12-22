@@ -96,7 +96,10 @@ def test_the_tool_still_runs(masking: bool) -> None:
     answers = run_dynamic(masking)["answers"]
     assert len(answers) == 2
     for answer in answers:
-        assert '\\"status\\": \\"success\\"' in answer
+        # Read, not matched as text: the SDK chooses the spacing it writes
+        # the tool's reply with (mcp 2.4.0 writes it without blanks).
+        reply = json.loads(json.loads(answer)["content"][0]["text"])
+        assert reply["status"] == "success"
         assert ("198.51.100.7" in answer) is not masking
 
 
