@@ -690,7 +690,9 @@ def run_http() -> None:
             self.app = app
 
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-            if scope["type"] != "http":
+            # A websocket handshake carries the same header and is checked the
+            # same way. Only the lifespan scope passes unchecked.
+            if scope["type"] not in ("http", "websocket"):
                 await self.app(scope, receive, send)
                 return
 
