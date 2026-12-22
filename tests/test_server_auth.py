@@ -135,3 +135,73 @@ class TestBearerAuthMiddleware:
         A token that holds one must not be matched by that byte."""
         status = await _status_for(monkeypatch, b"Bearer tok\xff", token="tok\ufffd")
         assert status == 401
+
+
+async def _websocket_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    authorization: bytes | None,
+    token: str = "secret-token",
+) -> dict[str, Any]:
+    """First message the HTTP app sends for a websocket handshake on /mcp.
+
+    Same route as ``_status_for``: the app run_http() hands to uvicorn, with
+    the header as the bytes the server passes on.
+    """
+    import uvicorn
+
+    monkeypatch.setattr(server.settings, "MCP_AUTH_TOKEN", token)
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: captured.update(app=app))
+    server.run_http()
+
+    headers = [(b"host", b"example.com")]
+    if authorization is not None:
+        headers.append((b"authorization", authorization))
+    scope = {
+        "type": "websocket",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "scheme": "ws",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "subprotocols": [],
+        "client": ("192.0.2.10", 40000),
+        "server": ("192.0.2.1", 8000),
+        "extensions": {"websocket.http.response": {}},
+    }
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "websocket.connect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    await captured["app"](scope, receive, send)
+    return sent[0]
+
+
+class TestWebSocketScopeAuth:
+    @pytest.mark.parametrize("authorization", [None, b"", b"Bearer wrong", b"Bearer \xff"])
+    async def test_handshake_without_the_token_is_denied_with_401(
+        self, monkeypatch: pytest.MonkeyPatch, authorization: bytes | None
+    ) -> None:
+        """A websocket handshake is checked like a request: 401 before any route.
+
+        The middleware passed every scope that is not ``http`` straight on, so
+        a websocket handshake reached the routes without the token. No route
+        takes a websocket today; the check must not depend on that.
+        """
+        first = await _websocket_answer(monkeypatch, authorization)
+        assert first["type"] == "websocket.http.response.start"
+        assert first["status"] == 401
+
+    async def test_handshake_with_the_token_reaches_the_router(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Control: the right token passes, and the close comes from the router behind it."""
+        first = await _websocket_answer(monkeypatch, b"Bearer secret-token")
+        assert first["type"] == "websocket.close"
